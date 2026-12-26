@@ -5,7 +5,7 @@ import QuartzCore
 /// - Resting: flat seam on both top AND bottom directly into the hardware notch (ZERO right-side dent!).
 /// - Expanding: slides horizontally out from the notch first, then drops straight down with a gentle spring.
 /// - Collapsing: waits 0.9s, retracts straight UP flush with the notch bottom first, then slides horizontally back into the resting wing (click outside / Esc collapses immediately).
-final class NotchCatPanelController: NSObject, NSMenuDelegate {
+final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecognizerDelegate {
     private static let wingWidth: CGFloat = 62
     private static let restingShoulder: CGFloat = 9
     private static let expandedShoulder: CGFloat = 14
@@ -264,6 +264,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate {
 
         let islandClick = NSClickGestureRecognizer(target: self, action: #selector(handleIslandClick(_:)))
         islandClick.buttonMask = 0x1
+        islandClick.delegate = self
         islandView.addGestureRecognizer(islandClick)
 
         let rightClick = NSClickGestureRecognizer(target: self, action: #selector(handleRightClick(_:)))
@@ -277,19 +278,20 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate {
         button.title = title
         button.isBordered = false
         button.wantsLayer = true
+        button.disableDefaultHighlight()
         button.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
         button.contentTintColor = primary ? .black : NSColor(calibratedWhite: 0.88, alpha: 1)
         button.layer?.cornerRadius = 9
-        button.hoverScale = 1.025
-        button.pressScale = 0.96
+        button.hoverScale = 1.03
+        button.pressScale = 0.955
         if primary {
             button.baseBgColor = NSColor(calibratedWhite: 0.96, alpha: 1.0).cgColor
             button.hoverBgColor = NSColor.white.cgColor
-            button.pressBgColor = NSColor(calibratedWhite: 0.84, alpha: 1.0).cgColor
+            button.pressBgColor = NSColor(calibratedWhite: 0.82, alpha: 1.0).cgColor
         } else {
             button.baseBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
-            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.24).cgColor
-            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.30).cgColor
+            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.25).cgColor
+            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.34).cgColor
         }
         button.layer?.backgroundColor = button.baseBgColor
     }
@@ -297,21 +299,22 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate {
     private func styleMusicControlButton(_ button: AnimatedPillButton, symbol: String, size: CGFloat, emphasized: Bool) {
         button.isBordered = false
         button.wantsLayer = true
+        button.disableDefaultHighlight()
         button.imagePosition = .imageOnly
-        button.contentTintColor = emphasized ? .white : NSColor(calibratedWhite: 0.86, alpha: 1)
+        button.contentTintColor = emphasized ? .white : NSColor(calibratedWhite: 0.88, alpha: 1)
         let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: symbol)?.withSymbolConfiguration(cfg)
         button.layer?.cornerRadius = emphasized ? 13 : 12
-        button.hoverScale = 1.12
-        button.pressScale = 0.86
+        button.hoverScale = 1.14
+        button.pressScale = 0.84
         if emphasized {
-            button.baseBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.16).cgColor
-            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.28).cgColor
-            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.36).cgColor
+            button.baseBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
+            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.32).cgColor
+            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.42).cgColor
         } else {
             button.baseBgColor = NSColor.clear.cgColor
-            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.16).cgColor
-            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.26).cgColor
+            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
+            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.28).cgColor
         }
         button.layer?.backgroundColor = button.baseBgColor
     }
@@ -667,6 +670,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate {
             musicPrevButton.resetVisualState()
             musicPlayPauseButton.resetVisualState()
             musicNextButton.resetVisualState()
+            musicArtworkView.resetVisualState()
         }
     }
 
@@ -803,6 +807,10 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate {
             pointerInside = hit
             handleHoverChange(inside: hit)
         }
+
+        // Reliable cursor-driven hover states for every expanded button & artwork
+        // (100% immune to macOS dropping NSTrackingArea events on non-activating LSUIElement panels!)
+        updateControlHoverStates(mouseScreen: mouse)
 
         // Smooth continuous eye gaze on the single hero cat throughout rest, morph, and expanded states
         let catScreen = screenRect(for: currentCatVisualRect)
@@ -958,6 +966,42 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate {
             : String(format: "耗时：%02d:%02d", m, s)
     }
 
+    private func updateControlHoverStates(mouseScreen: NSPoint) {
+        let active = isExpanded && dropVal > 0.72 && !cardContent.isHidden
+        guard active else {
+            openButton.setHovered(false)
+            quitButton.setHovered(false)
+            musicPrevButton.setHovered(false)
+            musicPlayPauseButton.setHovered(false)
+            musicNextButton.setHovered(false)
+            musicArtworkView.setHovered(false)
+            return
+        }
+        let ptInPanel = NSPoint(x: mouseScreen.x - panel.frame.origin.x, y: mouseScreen.y - panel.frame.origin.y)
+        openButton.setHovered(openButton.bounds.contains(openButton.convert(ptInPanel, from: nil)))
+        quitButton.setHovered(quitButton.bounds.contains(quitButton.convert(ptInPanel, from: nil)))
+        musicPrevButton.setHovered(musicPrevButton.bounds.contains(musicPrevButton.convert(ptInPanel, from: nil)))
+        musicPlayPauseButton.setHovered(musicPlayPauseButton.bounds.contains(musicPlayPauseButton.convert(ptInPanel, from: nil)))
+        musicNextButton.setHovered(musicNextButton.bounds.contains(musicNextButton.convert(ptInPanel, from: nil)))
+        musicArtworkView.setHovered(musicArtworkView.bounds.contains(musicArtworkView.convert(ptInPanel, from: nil)))
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
+        let pt = event.locationInWindow
+        let interactiveViews: [NSView] = [
+            openButton, quitButton,
+            musicPrevButton, musicPlayPauseButton, musicNextButton,
+            musicArtworkView
+        ]
+        for v in interactiveViews where !v.isHidden && !cardContent.isHidden {
+            let local = v.convert(pt, from: nil)
+            if v.bounds.contains(local) {
+                return false
+            }
+        }
+        return true
+    }
+
     @objc private func handleIslandClick(_ sender: NSClickGestureRecognizer) {
         let pt = sender.location(in: islandView)
         if !isExpanded {
@@ -969,6 +1013,15 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate {
         if currentCatVisualRect.insetBy(dx: -4, dy: -4).contains(pt) {
             heroCat.triggerPetReaction()
             sounds.play(.love)
+            return
+        }
+        // Clicking the track title / artist area in the music bar also opens Apple Music
+        let ptInCard = cardContent.convert(pt, from: islandView)
+        if musicBar.frame.contains(ptInCard) {
+            let ptInBar = musicBar.convert(ptInCard, from: cardContent)
+            if ptInBar.x < musicPrevButton.frame.minX {
+                openAppleMusic()
+            }
         }
     }
 

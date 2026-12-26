@@ -50,6 +50,12 @@ final class CatView: NSView {
 
     override var isFlipped: Bool { true } // Top-down pixel grid coordinates
 
+    /// Mouse-transparent: `CatView` is positioned via `CALayer.transform`, so its unscaled `frame` at
+    /// `(0, 0, 96, 84)` must NEVER intercept clicks meant for underlying card buttons or artwork.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
     func triggerPetReaction() {
         petBlushLife = 1.0
         heartLife = 1.0

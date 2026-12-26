@@ -104,10 +104,10 @@ final class AppleMusicController {
     func openMusicApp(andPlay: Bool = false) {
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.musicBundleID) else { return }
         let config = NSWorkspace.OpenConfiguration()
-        config.activates = !andPlay
+        config.activates = true
         NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] _, _ in
             guard andPlay else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                 self?.runMusicScript("tell application \"Music\" to play") {
                     self?.refreshStateFromRunningApp()
                 }

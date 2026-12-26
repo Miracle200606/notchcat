@@ -2,10 +2,18 @@ import AppKit
 import QuartzCore
 
 /// Tactile Dynamic-Island-style button with smooth hover lift, press squash, and spring rebound.
-/// Uses center-pivoted `CATransform3D` so AppKit `frame` layout never conflicts with `anchorPoint`.
+/// Designed specifically for borderless `.nonactivatingPanel` windows:
+/// - Overrides `acceptsFirstMouse(for:)` so first click works immediately without activating the app.
+/// - Supports explicit `setHovered(_:)` driven from the panel's cursor loop (100% reliable even when
+///   `ignoresMouseEvents` toggles dynamically on an `LSUIElement` app).
+/// - Uses center-pivoted `CATransform3D` so AppKit `frame` layout never conflicts with `anchorPoint`.
 final class AnimatedPillButton: NSButton {
     var baseBgColor: CGColor = NSColor.clear.cgColor {
-        didSet { if !isHovered && !isPressed { layer?.backgroundColor = baseBgColor } }
+        didSet {
+            if !isHovered && !isPressed {
+                layer?.backgroundColor = baseBgColor
+            }
+        }
     }
     var hoverBgColor: CGColor = NSColor(calibratedWhite: 1.0, alpha: 0.16).cgColor
     var pressBgColor: CGColor = NSColor(calibratedWhite: 1.0, alpha: 0.24).cgColor
@@ -15,44 +23,39 @@ final class AnimatedPillButton: NSButton {
 
     private var isHovered = false
     private var isPressed = false
-    private var trackingArea: NSTrackingArea?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        (cell as? NSButtonCell)?.highlightsBy = [] // Prevent ugly gray default AppKit highlight overlay
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
-        let area = NSTrackingArea(
-            rect: .zero,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        super.mouseEntered(with: event)
-        guard isEnabled else { return }
-        isHovered = true
-        if !isPressed {
-            animateState(scale: hoverScale, bg: hoverBgColor, spring: true, stiffness: 420, damping: 24)
+    func disableDefaultHighlight() {
+        (cell as? NSButtonCell)?.highlightsBy = []
+        (cell as? NSButtonCell)?.showsStateBy = []
+    }
+
+    func setHovered(_ hovered: Bool) {
+        guard isEnabled else {
+            if isHovered {
+                isHovered = false
+                animateState(scale: 1.0, bg: baseBgColor, spring: true, stiffness: 360, damping: 26)
+            }
+            return
         }
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        super.mouseExited(with: event)
-        isHovered = false
-        if !isPressed {
+        guard hovered != isHovered else { return }
+        isHovered = hovered
+        guard !isPressed else { return }
+        if hovered {
+            animateState(scale: hoverScale, bg: hoverBgColor, spring: true, stiffness: 440, damping: 22)
+        } else {
             animateState(scale: 1.0, bg: baseBgColor, spring: true, stiffness: 360, damping: 26)
         }
     }
@@ -62,36 +65,61 @@ final class AnimatedPillButton: NSButton {
         isPressed = true
         animateState(scale: pressScale, bg: pressBgColor, spring: false, duration: 0.065)
 
-        super.mouseDown(with: event)
+        var inside = true
+        if let win = window {
+            win.trackEvents(
+                matching: [.leftMouseDragged, .leftMouseUp],
+                timeout: NSEvent.foreverDuration,
+                mode: .eventTracking
+            ) { [weak self] ev, stop in
+                guard let self, let ev else {
+                    stop.pointee = true
+                    return
+                }
+                let pt = self.convert(ev.locationInWindow, from: nil)
+                let nowInside = self.bounds.insetBy(dx: -6, dy: -6).contains(pt)
+                if ev.type == .leftMouseDragged {
+                    if nowInside != inside {
+                        inside = nowInside
+                        self.animateState(
+                            scale: inside ? self.pressScale : 1.0,
+                            bg: inside ? self.pressBgColor : self.baseBgColor,
+                            spring: false,
+                            duration: 0.08
+                        )
+                    }
+                } else if ev.type == .leftMouseUp {
+                    inside = nowInside
+                    stop.pointee = true
+                }
+            }
+        }
 
         isPressed = false
-        let inside: Bool
-        if let win = window {
-            let pt = convert(win.mouseLocationOutsideOfEventStream, from: nil)
-            inside = bounds.contains(pt)
-        } else {
-            inside = false
-        }
         isHovered = inside
         animateState(
             scale: inside ? hoverScale : 1.0,
             bg: inside ? hoverBgColor : baseBgColor,
             spring: true,
             stiffness: 520,
-            damping: 20
+            damping: 19
         )
+
+        if inside, let action {
+            sendAction(action, to: target)
+        }
     }
 
     /// Plays a crisp tactile pop (e.g., when Play/Pause icon toggles).
     func playPop() {
         guard let layer else { return }
-        let start = centerScaleTransform(0.84)
+        let start = centerScaleTransform(0.82)
         let target = centerScaleTransform(isHovered ? hoverScale : 1.0)
         let anim = CASpringAnimation(keyPath: "transform")
         anim.fromValue = NSValue(caTransform3D: start)
         anim.toValue = NSValue(caTransform3D: target)
         anim.stiffness = 500
-        anim.damping = 21
+        anim.damping = 20
         anim.mass = 0.85
         anim.duration = anim.settlingDuration
         layer.transform = target
@@ -139,7 +167,7 @@ final class AnimatedPillButton: NSButton {
             sAnim.toValue = NSValue(caTransform3D: targetTransform)
             sAnim.stiffness = stiffness
             sAnim.damping = damping
-            sAnim.mass = 0.9
+            sAnim.mass = 0.85
             sAnim.duration = sAnim.settlingDuration
             layer.transform = targetTransform
             layer.add(sAnim, forKey: "notchcat.scale")
@@ -163,46 +191,73 @@ final class AnimatedPillButton: NSButton {
     }
 }
 
-/// Interactive album-art thumbnail view with smooth hover lift & press pop.
+/// Interactive album-art thumbnail view with first-mouse clicks, reliable cursor-loop hover lift, and press pop.
 final class AnimatedArtworkView: NSImageView {
     var onClick: (() -> Void)?
     private var isHovered = false
-    private var trackingArea: NSTrackingArea?
+    private var isPressed = false
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
-        let area = NSTrackingArea(
-            rect: .zero,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        super.mouseEntered(with: event)
-        isHovered = true
-        animateScale(1.07, stiffness: 440, damping: 22)
+    /// Claim all hits inside our bounds so child badge labels (`♪`) never swallow clicks.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let superview else { return nil }
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
     }
 
-    override func mouseExited(with event: NSEvent) {
-        super.mouseExited(with: event)
+    func setHovered(_ hovered: Bool) {
+        guard hovered != isHovered else { return }
+        isHovered = hovered
+        guard !isPressed else { return }
+        animateScale(hovered ? 1.09 : 1.0, stiffness: hovered ? 440 : 360, damping: hovered ? 21 : 25)
+    }
+
+    func resetVisualState() {
         isHovered = false
-        animateScale(1.0, stiffness: 360, damping: 25)
+        isPressed = false
+        guard let layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.removeAllAnimations()
+        layer.transform = CATransform3DIdentity
+        CATransaction.commit()
     }
 
     override func mouseDown(with event: NSEvent) {
-        animateScale(0.90, stiffness: 600, damping: 32)
-    }
+        isPressed = true
+        animateScale(0.88, stiffness: 600, damping: 32)
 
-    override func mouseUp(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        let inside = bounds.contains(pt)
+        var inside = true
+        if let win = window {
+            win.trackEvents(
+                matching: [.leftMouseDragged, .leftMouseUp],
+                timeout: NSEvent.foreverDuration,
+                mode: .eventTracking
+            ) { [weak self] ev, stop in
+                guard let self, let ev else {
+                    stop.pointee = true
+                    return
+                }
+                let pt = self.convert(ev.locationInWindow, from: nil)
+                let nowInside = self.bounds.insetBy(dx: -6, dy: -6).contains(pt)
+                if ev.type == .leftMouseDragged {
+                    if nowInside != inside {
+                        inside = nowInside
+                        self.animateScale(inside ? 0.88 : 1.0, stiffness: 500, damping: 28)
+                    }
+                } else if ev.type == .leftMouseUp {
+                    inside = nowInside
+                    stop.pointee = true
+                }
+            }
+        }
+
+        isPressed = false
         isHovered = inside
-        animateScale(inside ? 1.07 : 1.0, stiffness: 520, damping: 20)
+        animateScale(inside ? 1.09 : 1.0, stiffness: 520, damping: 19)
         if inside { onClick?() }
     }
 
