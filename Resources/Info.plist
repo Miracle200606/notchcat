@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>NotchCat</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.miracle200606.NotchCat</string>
+    <key>CFBundleName</key>
+    <string>NotchCat</string>
+    <key>CFBundleDisplayName</key>
+    <string>NotchCat</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.01</string>
+    <key>CFBundleVersion</key>
+    <string>1001</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>NotchCat 需要访问 Apple Music 以显示正在播放的曲目并支持播放、暂停与切歌控制。</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>

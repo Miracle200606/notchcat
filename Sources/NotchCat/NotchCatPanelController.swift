@@ -1,0 +1,973 @@
+import AppKit
+import QuartzCore
+
+/// Pure #000000 Dynamic-Island extension fused seamlessly into the LEFT edge of the MacBook notch.
+/// - Resting: flat seam on both top AND bottom directly into the hardware notch (ZERO right-side dent!).
+/// - Expanding: slides horizontally out from the notch first, then drops straight down with a gentle spring.
+/// - Collapsing: waits 0.9s, retracts straight UP flush with the notch bottom first, then slides horizontally back into the resting wing (click outside / Esc collapses immediately).
+final class NotchCatPanelController: NSObject, NSMenuDelegate {
+    private static let wingWidth: CGFloat = 62
+    private static let restingShoulder: CGFloat = 9
+    private static let expandedShoulder: CGFloat = 14
+    private static let pillBottomRadius: CGFloat = 11
+    private static let cardBottomRadius: CGFloat = 22
+    private static let cardTotalWidth: CGFloat = 312
+    private static let cardDropBelowBar: CGFloat = 180
+    private static let panelWidth: CGFloat = 372
+    private static let panelHeight: CGFloat = 240
+    private static let hoverLeaveDelay: TimeInterval = 0.90 // grace delay before folding back
+
+    private static let catCanonicalWidth: CGFloat = 96.0
+    private static let catCanonicalHeight: CGFloat = 84.0
+    private static let catRestingScale: CGFloat = 0.375 // 1.5 / 4.0 -> exact 3×3 Retina px per art pixel!
+
+    private let store: SessionStateStore
+    private let sounds = SoundManager()
+    private let music = AppleMusicController()
+    private let panel: NSPanel
+    private let container = NSView()
+    private let islandShapeLayer = CAShapeLayer()
+    private let contentMaskLayer = CAShapeLayer()
+    private let islandView = NSView()
+
+    private let heroCat = CatView()
+    private let pillDot = NSView()
+
+    private let cardContent = NSView()
+    private let stateBadge = NSView()
+    private let stateBadgeDot = NSView()
+    private let stateLabel = NSTextField(labelWithString: "休息中")
+    private let toolLabel = NSTextField(labelWithString: "工具：—")
+    private let elapsedLabel = NSTextField(labelWithString: "耗时：--:--")
+    private let musicBar = NSView()
+    private let musicArtworkView = NSImageView()
+    private let musicArtworkBadge = NSTextField(labelWithString: "♪")
+    private let musicTitleLabel = NSTextField(labelWithString: "Apple Music")
+    private let musicArtistLabel = NSTextField(labelWithString: "未在播放 · 点 ▶ 启动")
+    private let musicPrevButton = NSButton(title: "", target: nil, action: nil)
+    private let musicPlayPauseButton = NSButton(title: "", target: nil, action: nil)
+    private let musicNextButton = NSButton(title: "", target: nil, action: nil)
+    private let openButton = NSButton(title: "打开 Antigravity", target: nil, action: nil)
+    private let quitButton = NSButton(title: "退出", target: nil, action: nil)
+
+    private let contextMenu = NSMenu()
+    private let soundMenuItem = NSMenuItem(title: "音效", action: nil, keyEquivalent: "")
+    private var lastAppliedState: CatSessionState?
+    private var musicPhase: Double = 0
+    private var musicSwayIntensity: CGFloat = 0
+
+    // Finite-duration Apple-curve two-stage orthogonal choreography (zero asymptotic 1-px tail crawl,
+    // zero mechanical corner stall, 120 Hz ProMotion while animating -> 30 Hz when settled):
+    // - Expand:   width 0->1 (0.18s) with gentle handoff into drop 0->1 (starts at 0.13s, 0.26s subtle cushion)
+    // - Collapse: drop 1->0 (0.21s straight up) with fluid handoff into width 1->0 (starts at 0.18s, 0.21s)
+    private var isExpanded = false
+    private var widthVal: CGFloat = 0
+    private var dropVal: CGFloat = 0
+    private var animActive = false
+    private var animExpanding = false
+    private var animElapsed: TimeInterval = 0
+    private var widthStartVal: CGFloat = 0
+    private var widthDelay: TimeInterval = 0
+    private var widthDuration: TimeInterval = 0.20
+    private var dropStartVal: CGFloat = 0
+    private var dropDelay: TimeInterval = 0
+    private var dropDuration: TimeInterval = 0.24
+    private var isHighRefresh = false
+    private var currentCatVisualRect = NSRect.zero
+
+    private var pointerInside = false
+    private var screenAsleep = false
+
+    private var hoverOpenWork: DispatchWorkItem?
+    private var hoverCloseWork: DispatchWorkItem?
+    private var frameTimer: Timer?
+    private var elapsedTimer: Timer?
+    private var lastTickTime: TimeInterval = ProcessInfo.processInfo.systemUptime
+
+    private var outsideClickMonitor: Any?
+    private var escapeKeyMonitor: Any?
+    private var screenChangeObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+
+    private var barHeight: CGFloat = 37.5
+    private var notchWidth: CGFloat = 208
+    private var islandRightEdgeLocalX: CGFloat = 0
+    private var notchLeftLocalX: CGFloat = 0
+
+    init(store: SessionStateStore) {
+        self.store = store
+        self.panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: Self.panelHeight),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        super.init()
+
+        setupPanel()
+        setupViews()
+        setupMenu()
+        repositionPanel()
+        setupNotifications()
+        apply(snapshot: store.snapshot)
+        apply(musicInfo: music.info)
+
+        store.onChange = { [weak self] snap in
+            self?.apply(snapshot: snap)
+        }
+        music.onChange = { [weak self] info in
+            self?.apply(musicInfo: info)
+        }
+        startFrameTimer()
+    }
+
+    func shutdown() {
+        stopTimers()
+        removeExpandedMonitors()
+        music.shutdown()
+        if let screenChangeObserver {
+            NotificationCenter.default.removeObserver(screenChangeObserver)
+            self.screenChangeObserver = nil
+        }
+        let wsnc = NSWorkspace.shared.notificationCenter
+        if let sleepObserver { wsnc.removeObserver(sleepObserver); self.sleepObserver = nil }
+        if let wakeObserver { wsnc.removeObserver(wakeObserver); self.wakeObserver = nil }
+        panel.orderOut(nil)
+    }
+
+    private func setupPanel() {
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        panel.acceptsMouseMovedEvents = true
+        panel.hidesOnDeactivate = false
+        panel.isMovable = false
+        panel.contentView = container
+        container.wantsLayer = true
+    }
+
+    private func setupViews() {
+        islandShapeLayer.fillColor = NSColor.black.cgColor
+        islandShapeLayer.strokeColor = nil
+        container.layer?.addSublayer(islandShapeLayer)
+
+        islandView.wantsLayer = true
+        contentMaskLayer.fillColor = NSColor.black.cgColor
+        contentMaskLayer.strokeColor = nil
+        islandView.layer?.mask = contentMaskLayer
+        container.addSubview(islandView)
+
+        heroCat.bodyReveal = 0
+        heroCat.frame = NSRect(x: 0, y: 0, width: Self.catCanonicalWidth, height: Self.catCanonicalHeight)
+        heroCat.wantsLayer = true
+        heroCat.layer?.magnificationFilter = .nearest
+        heroCat.layer?.minificationFilter = .nearest
+        pillDot.wantsLayer = true
+        pillDot.layer?.cornerRadius = 3.5
+
+        cardContent.wantsLayer = true
+        cardContent.alphaValue = 0
+        cardContent.isHidden = true
+
+        stateBadge.wantsLayer = true
+        stateBadge.layer?.cornerRadius = 9
+
+        stateBadgeDot.wantsLayer = true
+        stateBadgeDot.layer?.cornerRadius = 3.5
+
+        stateLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        stateLabel.textColor = .white
+
+        toolLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        toolLabel.textColor = NSColor(calibratedWhite: 0.72, alpha: 1)
+        toolLabel.lineBreakMode = .byTruncatingMiddle
+        toolLabel.maximumNumberOfLines = 1
+
+        elapsedLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        elapsedLabel.textColor = NSColor(calibratedWhite: 0.50, alpha: 1)
+
+        // Sleek Apple Music mini-player bar
+        musicBar.wantsLayer = true
+        musicBar.layer?.cornerRadius = 11
+        musicBar.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor
+
+        musicArtworkView.wantsLayer = true
+        musicArtworkView.layer?.cornerRadius = 7
+        musicArtworkView.layer?.masksToBounds = true
+        musicArtworkView.layer?.backgroundColor = NSColor(calibratedRed: 0.98, green: 0.30, blue: 0.44, alpha: 0.22).cgColor
+        musicArtworkView.imageScaling = .scaleProportionallyUpOrDown
+
+        musicArtworkBadge.font = NSFont.systemFont(ofSize: 14, weight: .bold)
+        musicArtworkBadge.textColor = NSColor(calibratedRed: 0.99, green: 0.36, blue: 0.49, alpha: 1)
+        musicArtworkBadge.alignment = .center
+
+        musicTitleLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        musicTitleLabel.textColor = .white
+        musicTitleLabel.lineBreakMode = .byTruncatingTail
+        musicTitleLabel.maximumNumberOfLines = 1
+
+        musicArtistLabel.font = NSFont.systemFont(ofSize: 10, weight: .regular)
+        musicArtistLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1)
+        musicArtistLabel.lineBreakMode = .byTruncatingTail
+        musicArtistLabel.maximumNumberOfLines = 1
+
+        styleMusicControlButton(musicPrevButton, symbol: "backward.fill", size: 11, emphasized: false)
+        musicPrevButton.target = self
+        musicPrevButton.action = #selector(musicPrevious)
+
+        styleMusicControlButton(musicPlayPauseButton, symbol: "play.fill", size: 12.5, emphasized: true)
+        musicPlayPauseButton.target = self
+        musicPlayPauseButton.action = #selector(musicTogglePlayPause)
+
+        styleMusicControlButton(musicNextButton, symbol: "forward.fill", size: 11, emphasized: false)
+        musicNextButton.target = self
+        musicNextButton.action = #selector(musicNext)
+
+        let openMusicTap = NSClickGestureRecognizer(target: self, action: #selector(openAppleMusic))
+        musicArtworkView.addGestureRecognizer(openMusicTap)
+
+        styleButton(openButton, title: "打开 Antigravity", primary: true)
+        openButton.target = self
+        openButton.action = #selector(openAntigravity)
+        if NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.antigravity") == nil {
+            openButton.isEnabled = false
+        }
+
+        styleButton(quitButton, title: "退出", primary: false)
+        quitButton.target = self
+        quitButton.action = #selector(quitApp)
+
+        islandView.addSubview(cardContent)
+        islandView.addSubview(pillDot)
+        islandView.addSubview(heroCat)
+
+        cardContent.addSubview(stateBadge)
+        stateBadge.addSubview(stateBadgeDot)
+        stateBadge.addSubview(stateLabel)
+        cardContent.addSubview(toolLabel)
+        cardContent.addSubview(elapsedLabel)
+        cardContent.addSubview(musicBar)
+        musicBar.addSubview(musicArtworkView)
+        musicArtworkView.addSubview(musicArtworkBadge)
+        musicBar.addSubview(musicTitleLabel)
+        musicBar.addSubview(musicArtistLabel)
+        musicBar.addSubview(musicPrevButton)
+        musicBar.addSubview(musicPlayPauseButton)
+        musicBar.addSubview(musicNextButton)
+        cardContent.addSubview(openButton)
+        cardContent.addSubview(quitButton)
+
+        let islandClick = NSClickGestureRecognizer(target: self, action: #selector(handleIslandClick(_:)))
+        islandClick.buttonMask = 0x1
+        islandView.addGestureRecognizer(islandClick)
+
+        let rightClick = NSClickGestureRecognizer(target: self, action: #selector(handleRightClick(_:)))
+        rightClick.buttonMask = 0x2
+        islandView.addGestureRecognizer(rightClick)
+
+        panel.orderFrontRegardless()
+    }
+
+    private func styleButton(_ button: NSButton, title: String, primary: Bool) {
+        button.title = title
+        button.isBordered = false
+        button.wantsLayer = true
+        button.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        button.contentTintColor = primary ? .black : NSColor(calibratedWhite: 0.86, alpha: 1)
+        button.layer?.cornerRadius = 9
+        button.layer?.backgroundColor = primary
+            ? NSColor.white.cgColor
+            : NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
+    }
+
+    private func styleMusicControlButton(_ button: NSButton, symbol: String, size: CGFloat, emphasized: Bool) {
+        button.isBordered = false
+        button.wantsLayer = true
+        button.imagePosition = .imageOnly
+        button.contentTintColor = emphasized ? .white : NSColor(calibratedWhite: 0.84, alpha: 1)
+        let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: symbol)?.withSymbolConfiguration(cfg)
+        button.layer?.cornerRadius = emphasized ? 13 : 12
+        button.layer?.backgroundColor = emphasized
+            ? NSColor(calibratedWhite: 1.0, alpha: 0.16).cgColor
+            : NSColor.clear.cgColor
+    }
+
+    private func setupMenu() {
+        contextMenu.delegate = self
+        let openItem = NSMenuItem(title: "打开 Antigravity", action: #selector(openAntigravity), keyEquivalent: "")
+        openItem.target = self
+        let playPauseItem = NSMenuItem(title: "Apple Music 播放 / 暂停", action: #selector(musicTogglePlayPause), keyEquivalent: "")
+        playPauseItem.target = self
+        let openMusicItem = NSMenuItem(title: "打开 Apple Music", action: #selector(openAppleMusic), keyEquivalent: "")
+        openMusicItem.target = self
+        let resetItem = NSMenuItem(title: "重置为空闲", action: #selector(resetIdle), keyEquivalent: "")
+        resetItem.target = self
+        soundMenuItem.target = self
+        soundMenuItem.action = #selector(toggleSound)
+        soundMenuItem.state = sounds.isEnabled ? .on : .off
+        let quitItem = NSMenuItem(title: "退出 NotchCat", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        contextMenu.addItem(openItem)
+        contextMenu.addItem(playPauseItem)
+        contextMenu.addItem(openMusicItem)
+        contextMenu.addItem(NSMenuItem.separator())
+        contextMenu.addItem(resetItem)
+        contextMenu.addItem(soundMenuItem)
+        contextMenu.addItem(NSMenuItem.separator())
+        contextMenu.addItem(quitItem)
+    }
+
+    private func setupNotifications() {
+        screenChangeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.repositionPanel()
+        }
+        let wsnc = NSWorkspace.shared.notificationCenter
+        sleepObserver = wsnc.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.screenAsleep = true
+            self?.stopTimers()
+        }
+        wakeObserver = wsnc.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.screenAsleep = false
+            self?.startFrameTimer()
+        }
+    }
+
+    private func repositionPanel() {
+        guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main else { return }
+        let sf = screen.frame
+        let topBar = screen.safeAreaInsets.top > 0 ? screen.safeAreaInsets.top : 24.0
+        barHeight = topBar
+
+        let notchLeftScreenX: CGFloat
+        let notchRightScreenX: CGFloat
+        if let leftArea = screen.auxiliaryTopLeftArea,
+           let rightArea = screen.auxiliaryTopRightArea,
+           leftArea.width > 0, rightArea.width > 0 {
+            notchLeftScreenX = leftArea.maxX
+            notchRightScreenX = rightArea.minX
+            notchWidth = notchRightScreenX - notchLeftScreenX
+        } else {
+            notchWidth = 180
+            notchLeftScreenX = sf.midX - notchWidth / 2
+            notchRightScreenX = sf.midX + notchWidth / 2
+        }
+
+        let panelRightX = notchRightScreenX + Self.expandedShoulder + 6.0
+        let panelX = panelRightX - Self.panelWidth
+        let panelY = sf.maxY - Self.panelHeight
+        panel.setFrame(NSRect(x: panelX, y: panelY, width: Self.panelWidth, height: Self.panelHeight), display: true)
+
+        islandRightEdgeLocalX = notchRightScreenX - panelX
+        notchLeftLocalX = notchLeftScreenX - panelX
+        islandView.frame = NSRect(x: 0, y: 0, width: Self.panelWidth, height: Self.panelHeight)
+
+        updateGeometry(widthRaw: widthVal, dropRaw: dropVal)
+    }
+
+    /// Smooth cubic-Bézier notch silhouette (Apple continuous-corner feel):
+    /// - Uses soft superellipse-like cubic Bézier curves for BOTH the top concave ears (k = 0.62)
+    ///   and the bottom convex corners (k = 0.58) so the left edge flows like liquid black glass.
+    /// - When `rightBottomRadius == 0` (resting or flush horizontal glide), bottom AND top edges run
+    ///   FLAT directly into the physical notch black block — ZERO dent or seam notch on the right side!
+    private func makeNotchPath(
+        left: CGFloat,
+        right: CGFloat,
+        bottom: CGFloat,
+        top: CGFloat,
+        leftShoulder: CGFloat,
+        rightShoulder: CGFloat,
+        leftBottomRadius: CGFloat,
+        rightBottomRadius: CGFloat
+    ) -> CGPath {
+        let p = CGMutablePath()
+        let maxR = max(0, min((right - left) * 0.45, (top - bottom) * 0.65))
+        let lsr = max(0, min(leftShoulder, (top - bottom) * 0.45))
+        let rsr = max(0, min(rightShoulder, (top - bottom) * 0.45))
+        let lbr = max(0, min(leftBottomRadius, maxR))
+        let rbr = max(0, min(rightBottomRadius, maxR))
+        let earK: CGFloat = 0.62
+        let cornerK: CGFloat = 0.58
+
+        p.move(to: CGPoint(x: left - lsr, y: top))
+        // Top-left smooth concave cubic Bézier ear
+        if lsr > 0.2 {
+            p.addCurve(
+                to: CGPoint(x: left, y: top - lsr),
+                control1: CGPoint(x: left - lsr * (1.0 - earK), y: top),
+                control2: CGPoint(x: left, y: top - lsr * (1.0 - earK))
+            )
+        } else {
+            p.addLine(to: CGPoint(x: left, y: top))
+        }
+        // Left vertical edge -> bottom-left smooth continuous convex corner
+        p.addLine(to: CGPoint(x: left, y: bottom + lbr))
+        if lbr > 0.2 {
+            p.addCurve(
+                to: CGPoint(x: left + lbr, y: bottom),
+                control1: CGPoint(x: left, y: bottom + lbr * (1.0 - cornerK)),
+                control2: CGPoint(x: left + lbr * (1.0 - cornerK), y: bottom)
+            )
+        } else {
+            p.addLine(to: CGPoint(x: left, y: bottom))
+        }
+        // Bottom edge straight across
+        p.addLine(to: CGPoint(x: right - rbr, y: bottom))
+        if rbr > 0.2 {
+            p.addCurve(
+                to: CGPoint(x: right, y: bottom + rbr),
+                control1: CGPoint(x: right - rbr * (1.0 - cornerK), y: bottom),
+                control2: CGPoint(x: right, y: bottom + rbr * (1.0 - cornerK))
+            )
+        } else {
+            // Flat straight into the dead hardware notch — ZERO dent!
+            p.addLine(to: CGPoint(x: right, y: bottom))
+        }
+        // Right vertical edge -> top-right concave cubic Bézier ear (only when dropped below notch)
+        if rsr > 0.2 {
+            p.addLine(to: CGPoint(x: right, y: top - rsr))
+            p.addCurve(
+                to: CGPoint(x: right + rsr, y: top),
+                control1: CGPoint(x: right, y: top - rsr * (1.0 - earK)),
+                control2: CGPoint(x: right + rsr * (1.0 - earK), y: top)
+            )
+        } else {
+            p.addLine(to: CGPoint(x: right, y: top))
+        }
+        p.closeSubpath()
+        return p
+    }
+
+    private func currentRestingRect() -> NSRect {
+        // Extend 24pt cleanly inside the dead camera notch with a flat right edge + flat bottom edge
+        // so the black wing merges 100% seamlessly with the physical MacBook notch!
+        let left = notchLeftLocalX - Self.wingWidth
+        let right = notchLeftLocalX + 24.0
+        let bottom = Self.panelHeight - barHeight
+        return NSRect(x: left, y: bottom, width: right - left, height: barHeight)
+    }
+
+    private func currentExpandedRect() -> NSRect {
+        let right = islandRightEdgeLocalX
+        let left = right - Self.cardTotalWidth
+        let bottom = Self.panelHeight - barHeight - Self.cardDropBelowBar
+        return NSRect(x: left, y: bottom, width: right - left, height: barHeight + Self.cardDropBelowBar)
+    }
+
+    private func updateGeometry(widthRaw: CGFloat, dropRaw: CGFloat) {
+        let wt = max(0, min(1, widthRaw))
+        let dtShape = max(0, min(1.04, dropRaw))
+        let dt = max(0, min(1, dropRaw))
+
+        let r0 = currentRestingRect()
+        let r1 = currentExpandedRect()
+
+        let left = r0.minX + (r1.minX - r0.minX) * wt
+        let right = r0.maxX + (r1.maxX - r0.maxX) * wt
+        let bottom = r0.minY + (r1.minY - r0.minY) * dtShape
+        let top = Self.panelHeight
+
+        // Left ear breathes smoothly from 9pt (hardware notch match) -> 10.5pt (horizontal) -> 14pt (expanded card)
+        let leftShoulder = Self.restingShoulder + 1.5 * wt + (Self.expandedShoulder - Self.restingShoulder - 1.5) * dt
+        // Bottom-left radius breathes gracefully 11pt -> 13.5pt during horizontal slide, then 13.5pt -> 22pt during drop
+        let lbr = Self.pillBottomRadius + 2.5 * wt + (Self.cardBottomRadius - Self.pillBottomRadius - 2.5) * dt
+        // Right bottom corner stays EXACTLY 0 when flush with the notch (no dent!),
+        // and grows strictly smaller than the drop distance so it never eats into the notch baseline.
+        let rbr = Self.cardBottomRadius * max(0, min(1, dt / 0.24))
+        let rightShoulder = Self.expandedShoulder * max(0, min(1, dt / 0.18))
+
+        let path = makeNotchPath(
+            left: left, right: right, bottom: bottom, top: top,
+            leftShoulder: leftShoulder,
+            rightShoulder: rightShoulder,
+            leftBottomRadius: lbr,
+            rightBottomRadius: rbr
+        )
+
+        // Single continuous hero cat rendered at canonical 96×84 (px = 4.0) and scaled on the GPU
+        // via CATransform3D inside the EXACT SAME CATransaction as the island silhouette!
+        // Both endpoints land on exact physical Retina pixel boundaries -> ZERO 1-px shimmer/jitter!
+        let restingHeadX = ((r0.minX + Self.wingWidth * 0.44) * 2.0).rounded() / 2.0
+        let barCenterY = Self.panelHeight - barHeight / 2.0
+
+        let expandedHeadX = r1.minX + 16.0 + 44.0
+        let expandedHeadY = r1.minY + 174.0 - 34.0
+
+        let headX = restingHeadX + (expandedHeadX - restingHeadX) * wt
+        let headY = barCenterY + (expandedHeadY - barCenterY) * dtShape
+        let s = Self.catRestingScale + (1.0 - Self.catRestingScale) * dtShape
+
+        let catOriginX = headX - 44.0 * s
+        let catOriginY = headY - 50.0 * s
+        let swayAngle = CGFloat(sin(musicPhase * 5.8)) * 0.125 * musicSwayIntensity
+        let beatBounce = CGFloat(abs(sin(musicPhase * 5.8))) * 1.4 * s * musicSwayIntensity
+
+        var catTransform = CATransform3DMakeTranslation(catOriginX, catOriginY + beatBounce, 0)
+        catTransform = CATransform3DScale(catTransform, s, s, 1.0)
+        if abs(swayAngle) > 0.0005 {
+            // Smooth head-sway around the cat's chin/neck pivot (44, 26) in canonical 96×84 space
+            catTransform = CATransform3DTranslate(catTransform, 44.0, 26.0, 0)
+            catTransform = CATransform3DRotate(catTransform, swayAngle, 0, 0, 1)
+            catTransform = CATransform3DTranslate(catTransform, -44.0, -26.0, 0)
+        }
+
+        currentCatVisualRect = NSRect(
+            x: catOriginX,
+            y: catOriginY,
+            width: Self.catCanonicalWidth * s,
+            height: Self.catCanonicalHeight * s
+        )
+
+        let settledEndpoint = !animActive && musicSwayIntensity < 0.005
+            && (s <= Self.catRestingScale + 0.001 || s >= 0.999)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        islandShapeLayer.path = path
+        contentMaskLayer.path = path
+        heroCat.layer?.minificationFilter = settledEndpoint ? .nearest : .linear
+        heroCat.layer?.transform = catTransform
+        CATransaction.commit()
+
+        heroCat.bodyReveal = max(0, min(1, (dt - 0.10) / 0.65))
+        heroCat.alphaValue = 1.0
+        heroCat.isHidden = false
+
+        // Resting status dot fades cleanly out as the card expands (stateBadgeDot takes over inside card).
+        let dotAlpha: CGFloat = dt > 0.04 ? 0 : max(0, min(1, 1.0 - wt * 1.8))
+        pillDot.frame = NSRect(x: notchLeftLocalX - 10, y: barCenterY - 3.5, width: 7, height: 7)
+        pillDot.alphaValue = dotAlpha
+        pillDot.isHidden = dotAlpha < 0.02
+
+        // Expanded card content (status + Apple Music mini-player + action buttons) clipped cleanly to island mask.
+        let cardW = r1.width
+        let contentH = Self.cardDropBelowBar
+        let contentPhase = max(0, min(1, (dt - 0.12) / 0.88))
+        let eased = 1.0 - pow(1.0 - contentPhase, 3.0)
+        let slideY = (1.0 - eased) * 20.0
+        let contentAlpha = max(0, min(1, (dt - 0.16) / 0.60))
+
+        cardContent.frame = NSRect(x: r1.minX, y: r1.minY + slideY, width: cardW, height: contentH)
+        cardContent.alphaValue = contentAlpha
+        cardContent.isHidden = contentAlpha < 0.02
+
+        // Top section: status badge, tool, elapsed (beside cat)
+        stateBadge.frame = NSRect(x: 120, y: contentH - 36, width: 84, height: 22)
+        stateBadgeDot.frame = NSRect(x: 8, y: 7.5, width: 7, height: 7)
+        stateLabel.frame = NSRect(x: 20, y: 2.5, width: 58, height: 17)
+        toolLabel.frame = NSRect(x: 120, y: contentH - 64, width: cardW - 136, height: 18)
+        elapsedLabel.frame = NSRect(x: 120, y: contentH - 83, width: cardW - 136, height: 16)
+
+        // Middle section: sleek Apple Music mini-player bar
+        let barW = cardW - 32
+        musicBar.frame = NSRect(x: 16, y: 48, width: barW, height: 38)
+        musicArtworkView.frame = NSRect(x: 6, y: 5, width: 28, height: 28)
+        musicArtworkBadge.frame = NSRect(x: 0, y: 4, width: 28, height: 20)
+        musicTitleLabel.frame = NSRect(x: 41, y: 19, width: barW - 128, height: 15)
+        musicArtistLabel.frame = NSRect(x: 41, y: 5, width: barW - 128, height: 13)
+        musicPrevButton.frame = NSRect(x: barW - 84, y: 7, width: 24, height: 24)
+        musicPlayPauseButton.frame = NSRect(x: barW - 58, y: 6, width: 26, height: 26)
+        musicNextButton.frame = NSRect(x: barW - 30, y: 7, width: 24, height: 24)
+
+        // Bottom section: primary actions
+        openButton.frame = NSRect(x: 16, y: 12, width: 194, height: 28)
+        quitButton.frame = NSRect(x: cardW - 16 - 78, y: 12, width: 78, height: 28)
+    }
+
+    private func setExpanded(_ expand: Bool) {
+        guard expand != isExpanded else { return }
+        isExpanded = expand
+        hoverOpenWork?.cancel(); hoverOpenWork = nil
+        hoverCloseWork?.cancel(); hoverCloseWork = nil
+        if !screenAsleep {
+            sounds.play(expand ? .open : .close)
+        }
+
+        // Launch finite-duration Apple-curve two-stage transition from current live values
+        // (smooth on mid-flight reversal, zero dead stall, zero endless 1-px tail crawl!).
+        animActive = true
+        animExpanding = expand
+        animElapsed = 0
+        widthStartVal = widthVal
+        dropStartVal = max(0, min(1, dropVal))
+
+        if expand {
+            let wRemain = Double(max(0, 1.0 - widthStartVal))
+            let dRemain = Double(max(0, 1.0 - dropStartVal))
+            widthDelay = 0
+            widthDuration = max(0.001, 0.18 * wRemain)
+            dropDelay = wRemain > 0.05 ? widthDuration * 0.72 : 0
+            dropDuration = max(0.001, 0.26 * max(0.25, dRemain))
+        } else {
+            let dRemain = Double(max(0, dropStartVal))
+            let wRemain = Double(max(0, widthStartVal))
+            dropDelay = 0
+            dropDuration = max(0.001, 0.21 * dRemain)
+            widthDelay = dRemain > 0.05 ? dropDuration * 0.86 : 0
+            widthDuration = max(0.001, 0.21 * max(0.25, wRemain))
+        }
+        setFrameRate(high: true)
+
+        if expand {
+            installExpandedMonitors()
+            startElapsedTimer()
+            updateElapsedText()
+        } else {
+            removeExpandedMonitors()
+            stopElapsedTimer()
+        }
+    }
+
+    private func cubicBezier(_ t: CGFloat, _ x1: CGFloat, _ y1: CGFloat, _ x2: CGFloat, _ y2: CGFloat) -> CGFloat {
+        if t <= 0 { return 0 }
+        if t >= 1 { return 1 }
+        var lo: CGFloat = 0
+        var hi: CGFloat = 1
+        for _ in 0..<14 {
+            let u = 0.5 * (lo + hi)
+            let inv = 1.0 - u
+            let x = 3 * inv * inv * u * x1 + 3 * inv * u * u * x2 + u * u * u
+            if x < t { lo = u } else { hi = u }
+        }
+        let u = 0.5 * (lo + hi)
+        let inv = 1.0 - u
+        return 3 * inv * inv * u * y1 + 3 * inv * u * u * y2 + u * u * u
+    }
+
+    private func installExpandedMonitors() {
+        removeExpandedMonitors()
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard let self, self.isExpanded else { return }
+            let pt = NSEvent.mouseLocation
+            let active = self.screenRect(for: self.currentExpandedRect()).insetBy(dx: -8, dy: -6)
+            if !active.contains(pt) {
+                DispatchQueue.main.async { self.setExpanded(false) }
+            }
+        }
+        escapeKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.isExpanded, event.keyCode == 53 else { return }
+            DispatchQueue.main.async { self.setExpanded(false) }
+        }
+    }
+
+    private func removeExpandedMonitors() {
+        if let m = outsideClickMonitor { NSEvent.removeMonitor(m); outsideClickMonitor = nil }
+        if let m = escapeKeyMonitor { NSEvent.removeMonitor(m); escapeKeyMonitor = nil }
+    }
+
+    private func screenRect(for localRect: NSRect) -> NSRect {
+        NSRect(
+            x: panel.frame.origin.x + localRect.origin.x,
+            y: panel.frame.origin.y + localRect.origin.y,
+            width: localRect.width,
+            height: localRect.height
+        )
+    }
+
+    private func startFrameTimer() {
+        setFrameRate(high: animActive)
+    }
+
+    private func setFrameRate(high: Bool) {
+        if frameTimer != nil && isHighRefresh == high { return }
+        frameTimer?.invalidate()
+        isHighRefresh = high
+        lastTickTime = ProcessInfo.processInfo.systemUptime
+        let interval: TimeInterval = high ? (1.0 / 120.0) : (1.0 / 30.0)
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+        timer.tolerance = high ? 0.0 : 0.005
+        RunLoop.main.add(timer, forMode: .common)
+        frameTimer = timer
+    }
+
+    private func stopTimers() {
+        frameTimer?.invalidate(); frameTimer = nil
+        stopElapsedTimer()
+        hoverOpenWork?.cancel(); hoverOpenWork = nil
+        hoverCloseWork?.cancel(); hoverCloseWork = nil
+    }
+
+    private func tick() {
+        guard !screenAsleep else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = min(max(now - lastTickTime, 0.001), 0.05)
+        lastTickTime = now
+
+        var needsGeometryRefresh = false
+        if animActive {
+            animElapsed += dt
+            let widthTarget: CGFloat = animExpanding ? 1.0 : 0.0
+            let dropTarget: CGFloat = animExpanding ? 1.0 : 0.0
+
+            let wtLin = CGFloat(max(0, min(1, (animElapsed - widthDelay) / widthDuration)))
+            let dtLin = CGFloat(max(0, min(1, (animElapsed - dropDelay) / dropDuration)))
+
+            let wEased = cubicBezier(wtLin, 0.42, 0.0, 0.18, 1.0)
+            let dEased = animExpanding
+                ? cubicBezier(dtLin, 0.22, 1.08, 0.36, 1.0)
+                : cubicBezier(dtLin, 0.42, 0.0, 0.18, 1.0)
+
+            widthVal = widthStartVal + (widthTarget - widthStartVal) * wEased
+            dropVal = dropStartVal + (dropTarget - dropStartVal) * dEased
+
+            let totalEnd = max(widthDelay + widthDuration, dropDelay + dropDuration)
+            if animElapsed >= totalEnd {
+                widthVal = widthTarget
+                dropVal = dropTarget
+                animActive = false
+                setFrameRate(high: false)
+            }
+            needsGeometryRefresh = true
+        }
+
+        // Smooth musical head-sway ramp when Apple Music is playing (gracefully levels back to 0° when paused!)
+        let shouldGroove = music.info.isPlaying && store.snapshot.state != .error
+        let targetIntensity: CGFloat = shouldGroove ? 1.0 : 0.0
+        if shouldGroove || musicSwayIntensity > 0.001 {
+            musicPhase += dt
+            let ramp = CGFloat(1.0 - exp(-8.0 * dt))
+            musicSwayIntensity += (targetIntensity - musicSwayIntensity) * ramp
+            if !shouldGroove && musicSwayIntensity < 0.004 {
+                musicSwayIntensity = 0
+                musicPhase = 0
+            }
+            needsGeometryRefresh = true
+        }
+
+        if needsGeometryRefresh {
+            updateGeometry(widthRaw: widthVal, dropRaw: dropVal)
+        }
+
+        // Hover hit testing
+        let mouse = NSEvent.mouseLocation
+        let triggerRect = screenRect(for: currentRestingRect()).insetBy(dx: -4, dy: -4)
+        let expandedHitRect = screenRect(for: currentExpandedRect()).insetBy(dx: -4, dy: -4)
+        let hit = isExpanded ? (expandedHitRect.contains(mouse) || triggerRect.contains(mouse)) : triggerRect.contains(mouse)
+        panel.ignoresMouseEvents = !hit
+
+        if hit != pointerInside {
+            pointerInside = hit
+            handleHoverChange(inside: hit)
+        }
+
+        // Smooth continuous eye gaze on the single hero cat throughout rest, morph, and expanded states
+        let catScreen = screenRect(for: currentCatVisualRect)
+        let dx = mouse.x - catScreen.midX
+        let dy = mouse.y - catScreen.midY
+        let dist = hypot(dx, dy)
+        let scale: CGFloat = 280.0 - 170.0 * max(0, min(1, dropVal))
+        let mag = min(1.0, dist / scale)
+        let ux = dist > 0.5 ? (dx / dist) * mag : 0
+        let uy = dist > 0.5 ? (dy / dist) * mag : 0
+
+        heroCat.targetGazeX = ux
+        heroCat.targetGazeY = uy
+        heroCat.step(dt: dt, now: now)
+    }
+
+    private func handleHoverChange(inside: Bool) {
+        hoverOpenWork?.cancel(); hoverOpenWork = nil
+        hoverCloseWork?.cancel(); hoverCloseWork = nil
+        if inside {
+            guard !isExpanded else { return }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.pointerInside, !self.isExpanded else { return }
+                self.setExpanded(true)
+            }
+            hoverOpenWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+        } else {
+            guard isExpanded else { return }
+            // 0.9s grace period before smoothly collapsing back!
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.pointerInside, self.isExpanded else { return }
+                self.setExpanded(false)
+            }
+            hoverCloseWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.hoverLeaveDelay, execute: work)
+        }
+    }
+
+    private func apply(snapshot: SessionSnapshot) {
+        let prevState = lastAppliedState
+        lastAppliedState = snapshot.state
+
+        heroCat.state = snapshot.state
+        let dotColor = dotNSColor(for: snapshot.state)
+        stateBadgeDot.layer?.backgroundColor = dotColor.cgColor
+        stateBadge.layer?.backgroundColor = dotColor.withAlphaComponent(0.18).cgColor
+        stateLabel.stringValue = snapshot.state.label
+        toolLabel.stringValue = snapshot.lastTool.map { "工具：\($0)" } ?? "工具：—"
+        updateElapsedText()
+        refreshPillDotColor()
+
+        // Play Coucou sound only on genuine state transitions (never on initial app boot or duplicate tool ticks)
+        if let prevState, prevState != snapshot.state, !screenAsleep {
+            switch snapshot.state {
+            case .thinking: sounds.play(.think)
+            case .working:  sounds.play(.work)
+            case .done:     sounds.play(.finish)
+            case .error:    sounds.play(.error)
+            case .idle:     break
+            }
+        }
+    }
+
+    private func apply(musicInfo: MusicTrackInfo) {
+        heroCat.isMusicPlaying = musicInfo.isPlaying
+        refreshPillDotColor()
+
+        let hasTrack = !musicInfo.title.isEmpty
+        musicTitleLabel.stringValue = hasTrack ? musicInfo.title : "Apple Music"
+        if musicInfo.isPlaying {
+            musicArtistLabel.stringValue = musicInfo.artist.isEmpty ? "正在播放" : musicInfo.artist
+        } else if hasTrack {
+            musicArtistLabel.stringValue = musicInfo.artist.isEmpty ? "已暂停" : "\(musicInfo.artist) · 已暂停"
+        } else {
+            musicArtistLabel.stringValue = "未在播放 · 点 ▶ 启动"
+        }
+
+        if let art = musicInfo.artwork {
+            musicArtworkView.image = art
+            musicArtworkBadge.isHidden = true
+        } else {
+            musicArtworkView.image = nil
+            musicArtworkBadge.isHidden = false
+        }
+
+        let symbolName = musicInfo.isPlaying ? "pause.fill" : "play.fill"
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
+        musicPlayPauseButton.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: symbolName)?.withSymbolConfiguration(cfg)
+        musicBar.layer?.backgroundColor = musicInfo.isPlaying
+            ? NSColor(calibratedRed: 0.98, green: 0.30, blue: 0.44, alpha: 0.14).cgColor
+            : NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor
+    }
+
+    private func refreshPillDotColor() {
+        if store.snapshot.state == .idle && music.info.isPlaying {
+            pillDot.layer?.backgroundColor = NSColor(calibratedRed: 0.98, green: 0.30, blue: 0.44, alpha: 1).cgColor
+        } else {
+            pillDot.layer?.backgroundColor = dotNSColor(for: store.snapshot.state).cgColor
+        }
+    }
+
+    private func dotNSColor(for state: CatSessionState) -> NSColor {
+        switch state {
+        case .idle:     return NSColor(calibratedRed: 0.52, green: 0.60, blue: 0.72, alpha: 1)
+        case .thinking: return NSColor(calibratedRed: 0.72, green: 0.58, blue: 1.00, alpha: 1)
+        case .working:  return NSColor(calibratedRed: 0.25, green: 0.82, blue: 1.00, alpha: 1)
+        case .done:     return NSColor(calibratedRed: 0.26, green: 0.88, blue: 0.56, alpha: 1)
+        case .error:    return NSColor(calibratedRed: 1.00, green: 0.42, blue: 0.46, alpha: 1)
+        }
+    }
+
+    private func startElapsedTimer() {
+        stopElapsedTimer()
+        let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.updateElapsedText()
+        }
+        timer.tolerance = 0.1
+        elapsedTimer = timer
+    }
+
+    private func stopElapsedTimer() {
+        elapsedTimer?.invalidate()
+        elapsedTimer = nil
+    }
+
+    private func updateElapsedText() {
+        let snap = store.snapshot
+        let interval: TimeInterval?
+        switch snap.state {
+        case .thinking, .working:
+            interval = snap.turnStartedAt.map { max(0, Date().timeIntervalSince($0)) }
+        case .done, .error:
+            interval = snap.lastTurnDuration
+        case .idle:
+            interval = nil
+        }
+        guard let interval else {
+            elapsedLabel.stringValue = "耗时：--:--"
+            return
+        }
+        let total = Int(interval)
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        elapsedLabel.stringValue = h > 0
+            ? String(format: "耗时：%d:%02d:%02d", h, m, s)
+            : String(format: "耗时：%02d:%02d", m, s)
+    }
+
+    @objc private func handleIslandClick(_ sender: NSClickGestureRecognizer) {
+        let pt = sender.location(in: islandView)
+        if !isExpanded {
+            if currentRestingRect().insetBy(dx: -4, dy: -4).contains(pt) {
+                setExpanded(true)
+            }
+            return
+        }
+        if currentCatVisualRect.insetBy(dx: -4, dy: -4).contains(pt) {
+            heroCat.triggerPetReaction()
+            sounds.play(.love)
+        }
+    }
+
+    @objc private func toggleSound() {
+        sounds.isEnabled.toggle()
+        soundMenuItem.state = sounds.isEnabled ? .on : .off
+        if sounds.isEnabled {
+            sounds.play(.love)
+        }
+    }
+
+    @objc private func musicTogglePlayPause() {
+        music.togglePlayPause()
+    }
+
+    @objc private func musicPrevious() {
+        music.previousTrack()
+    }
+
+    @objc private func musicNext() {
+        music.nextTrack()
+    }
+
+    @objc private func openAppleMusic() {
+        music.openMusicApp(andPlay: false)
+    }
+
+    @objc private func handleRightClick(_ sender: NSClickGestureRecognizer) {
+        contextMenu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    @objc private func openAntigravity() {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.antigravity") else { return }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: config, completionHandler: nil)
+        setExpanded(false)
+    }
+
+    @objc private func resetIdle() {
+        store.resetToIdle()
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+}

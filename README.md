@@ -1,0 +1,49 @@
+# NotchCat
+
+轻量原生 macOS 刘海像素猫伴侣（纯 AppKit + CoreAnimation + 纯 C Unix Socket 转发器），专为带刘海的 MacBook 打造，融合 **Google Antigravity 会话状态监测** 与 **Apple Music 灵动岛微控**。
+
+## 特性（v1.0.01）
+
+- **纯黑 `#000000` 刘海一体化外形**
+  - 紧贴 MacBook 硬件刘海左侧无缝衔接（零接缝凹口），采用苹果连续曲率风格的三次贝塞尔凹耳与圆角。
+  - **两段式正交展开 / 收回**：展开时先水平伸出再垂直落开，收回时先垂直收平至刘海底线再水平缩回待机位；过渡期间自适应切至 **120 Hz ProMotion**，静止后自动回落低功耗 **30 Hz**。
+- **手工像素三花奶猫 + 连续形变**
+  - 唯一 `heroCat` 规范整数像素骨架（`96×84`），通过 GPU `CATransform3D` 与刘海外形原子同步缩放，从待机小猫到展开坐姿全程连续不消失、无 1 px 抖动。
+  - 眼神平滑追随鼠标（含思考态柔焦半眯眼），支持 `idle`（眨眼）、`thinking`（半眯思考眼 + 托下巴小爪 + 抖耳 + 悬浮 `?`）、`working`（敲迷你像素键盘）、`done`（笑眼蹦跳冒星）、`error`（`> <` 惊吓）五种状态；展开后点击小猫可触发脸红与像素爱心。
+- **Apple Music 联动与摇头律动**
+  - 通过 `DistributedNotificationCenter`（`com.apple.Music.playerInfo`）零轮询实时同步播放状态、曲名、歌手与专辑封面（未打开 Apple Music 时绝不自动拉起）。
+  - 播放音乐时小猫随节拍自然**摇头晃脑**并冒出浮动像素音符 `♪`；展开卡片内置紧凑控制栏，支持**上一首 / 播放暂停 / 下一首**与一键唤起 Apple Music。
+- **轻巧音效系统**
+  - 支持展开、收回、思考、干活、完成、出错、摸猫音效；右键菜单一键开关（状态持久化）。
+  - 内置零依赖纯代码合成柔和提示音；如本机已安装自定义或第三方本地音效包，也可放入 `Resources/sounds/`（不随仓库分发）自动加载。
+- **极致轻量与隐私边界**
+  - 无 Electron、无 Xcode 工程依赖，仅用 `CommandLineTools` 编译，二进制仅几百 KB。
+  - Hook 仅注册 `PreInvocation`、`PostToolUse`、`PostInvocation`、`Stop`（不注册 `PreToolUse`，绝不拦截审批）；仅监听 `0700`/`0600` 私有 Unix Domain Socket，无联网、无遥测、不落盘日志。
+
+## 构建与安装
+
+需要 macOS 15.0+（Apple Silicon / `arm64`）与 Xcode Command Line Tools（`swiftc` / `clang`）。
+
+```sh
+chmod +x scripts/*.sh
+./scripts/build.sh --install
+open -a /Applications/NotchCat.app
+```
+
+> 首次在展开卡片中点击 Apple Music 播放控制按钮时，macOS 会弹出一次「允许 NotchCat 控制音乐」自动化权限提示，点允许即可。
+
+## 接入 / 卸载 Antigravity Hook
+
+```sh
+# 写入 ~/.gemini/config/hooks.json 的 "notchcat" 键（保留已有其他键，首次自动备份）
+./scripts/install-hooks.sh
+
+# 仅移除 "notchcat" 键，并可选清理 socket/lock
+./scripts/uninstall-hooks.sh --clean-socket
+```
+
+接入后新开一个 Antigravity 会话（或重启一次 Antigravity）即可实时联动。
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
