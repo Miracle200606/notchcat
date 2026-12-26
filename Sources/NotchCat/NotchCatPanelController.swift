@@ -1,6 +1,20 @@
 import AppKit
 import QuartzCore
 
+/// Dedicated non-activating panel subclass for MacBook notch overlays.
+/// - `constrainFrameRect` returns the exact requested rect so macOS NEVER shoves the notch panel
+///   down below the menu bar during Fullscreen / Space transitions.
+/// - `canBecomeKey` / `canBecomeMain` stay `false` so interacting with NotchCat inside a Fullscreen
+///   Space never yanks macOS back to a Desktop Space.
+private final class NotchPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+}
+
 /// Pure #000000 Dynamic-Island extension fused seamlessly into the LEFT edge of the MacBook notch.
 /// - Resting: flat seam on both top AND bottom directly into the hardware notch (ZERO right-side dent!).
 /// - Expanding: slides horizontally out from the notch first, then drops straight down with a gentle spring.
@@ -25,7 +39,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private let store: SessionStateStore
     private let sounds = SoundManager()
     private let music = AppleMusicController()
-    private let panel: NSPanel
+    private let panel: NotchPanel
     private let container = NSView()
     private let islandShapeLayer = CAShapeLayer()
     private let contentMaskLayer = CAShapeLayer()
@@ -99,6 +113,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private var outsideClickMonitor: Any?
     private var escapeKeyMonitor: Any?
     private var screenChangeObserver: NSObjectProtocol?
+    private var spaceChangeObserver: NSObjectProtocol?
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
 
@@ -109,7 +124,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
 
     init(store: SessionStateStore) {
         self.store = store
-        self.panel = NSPanel(
+        self.panel = NotchPanel(
             contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: Self.panelHeight),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -143,6 +158,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             self.screenChangeObserver = nil
         }
         let wsnc = NSWorkspace.shared.notificationCenter
+        if let spaceChangeObserver { wsnc.removeObserver(spaceChangeObserver); self.spaceChangeObserver = nil }
         if let sleepObserver { wsnc.removeObserver(sleepObserver); self.sleepObserver = nil }
         if let wakeObserver { wsnc.removeObserver(wakeObserver); self.wakeObserver = nil }
         panel.orderOut(nil)
@@ -152,8 +168,13 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
+        panel.isFloatingPanel = true
+        panel.worksWhenModal = true
+        panel.animationBehavior = .none
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        // Avoid combining `.stationary` with `.fullScreenAuxiliary` — on macOS 15 that combo
+        // causes panels to detach, freeze, or vanish during Fullscreen Space swipes.
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.acceptsMouseMovedEvents = true
         panel.hidesOnDeactivate = false
         panel.isMovable = false
@@ -489,6 +510,12 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             self?.repositionPanel()
         }
         let wsnc = NSWorkspace.shared.notificationCenter
+        spaceChangeObserver = wsnc.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.handleActiveSpaceDidChange()
+        }
         sleepObserver = wsnc.addObserver(
             forName: NSWorkspace.screensDidSleepNotification,
             object: nil, queue: .main
@@ -501,15 +528,38 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             object: nil, queue: .main
         ) { [weak self] _ in
             self?.screenAsleep = false
+            self?.repositionPanel()
+            self?.panel.orderFrontRegardless()
             self?.startFrameTimer()
+        }
+    }
+
+    private func handleActiveSpaceDidChange() {
+        if isMenuOpen {
+            contextMenu.cancelTrackingWithoutAnimation()
+            isMenuOpen = false
+        }
+        if isExpanded {
+            setExpanded(false, silent: true)
+        }
+        repositionPanel()
+        panel.orderFrontRegardless()
+        // Re-assert frame & z-order once macOS finishes the Fullscreen Space transition animation
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, !self.screenAsleep else { return }
+            self.repositionPanel()
+            self.panel.orderFrontRegardless()
         }
     }
 
     private func repositionPanel() {
         guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main else { return }
         let sf = screen.frame
-        let topBar = screen.safeAreaInsets.top > 0 ? screen.safeAreaInsets.top : 24.0
-        barHeight = topBar
+        if screen.safeAreaInsets.top > 0 {
+            barHeight = screen.safeAreaInsets.top
+        } else if barHeight <= 0 {
+            barHeight = 24.0
+        }
 
         let notchLeftScreenX: CGFloat
         let notchRightScreenX: CGFloat
@@ -529,6 +579,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         let panelX = panelRightX - Self.panelWidth
         let panelY = sf.maxY - Self.panelHeight
         panel.setFrame(NSRect(x: panelX, y: panelY, width: Self.panelWidth, height: Self.panelHeight), display: true)
+        panel.orderFrontRegardless()
 
         islandRightEdgeLocalX = notchRightScreenX - panelX
         notchLeftLocalX = notchLeftScreenX - panelX
