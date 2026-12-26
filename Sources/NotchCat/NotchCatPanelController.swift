@@ -53,7 +53,15 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private var lastMusicPlayingState: Bool?
 
     private let contextMenu = NSMenu()
-    private let soundMenuItem = NSMenuItem(title: "音效", action: nil, keyEquivalent: "")
+    private let menuHeaderItem = NSMenuItem.sectionHeader(title: "NotchCat")
+    private let menuMusicHeaderItem = NSMenuItem.sectionHeader(title: "Apple Music")
+    private let menuPlayPauseItem = NSMenuItem(title: "播放", action: nil, keyEquivalent: "")
+    private let menuPrevItem = NSMenuItem(title: "上一首", action: nil, keyEquivalent: "")
+    private let menuNextItem = NSMenuItem(title: "下一首", action: nil, keyEquivalent: "")
+    private let soundMenuItem = NSMenuItem(title: "开启音效", action: nil, keyEquivalent: "")
+    private let volumeSlider = NSSlider(value: 70, minValue: 0, maxValue: 100, target: nil, action: nil)
+    private let volumeIconButton = NSButton(title: "", target: nil, action: nil)
+    private let volumeValueLabel = NSTextField(labelWithString: "70%")
     private var lastAppliedState: CatSessionState?
     private var musicPhase: Double = 0
     private var musicSwayIntensity: CGFloat = 0
@@ -326,27 +334,131 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
 
     private func setupMenu() {
         contextMenu.delegate = self
-        let openItem = NSMenuItem(title: "打开 Antigravity", action: #selector(openAntigravity), keyEquivalent: "")
-        openItem.target = self
-        let playPauseItem = NSMenuItem(title: "Apple Music 播放 / 暂停", action: #selector(musicTogglePlayPause), keyEquivalent: "")
-        playPauseItem.target = self
-        let openMusicItem = NSMenuItem(title: "打开 Apple Music", action: #selector(openAppleMusic), keyEquivalent: "")
-        openMusicItem.target = self
-        let resetItem = NSMenuItem(title: "重置为空闲", action: #selector(resetIdle), keyEquivalent: "")
-        resetItem.target = self
-        soundMenuItem.target = self
-        soundMenuItem.action = #selector(toggleSound)
-        soundMenuItem.state = sounds.isEnabled ? .on : .off
-        let quitItem = NSMenuItem(title: "退出 NotchCat", action: #selector(quitApp), keyEquivalent: "q")
-        quitItem.target = self
+        contextMenu.autoenablesItems = false
+
+        // Header: live app version & cat state
+        menuHeaderItem.isEnabled = false
+        contextMenu.addItem(menuHeaderItem)
+        contextMenu.addItem(NSMenuItem.separator())
+
+        // Antigravity section
+        let openItem = makeMenuItem(title: "打开 Antigravity", symbol: "arrow.up.forward.app", action: #selector(openAntigravity))
+        let resetItem = makeMenuItem(title: "重置为空闲", symbol: "arrow.counterclockwise", action: #selector(resetIdle))
         contextMenu.addItem(openItem)
-        contextMenu.addItem(playPauseItem)
+        contextMenu.addItem(resetItem)
+        contextMenu.addItem(NSMenuItem.separator())
+
+        // Apple Music section
+        menuMusicHeaderItem.isEnabled = false
+        contextMenu.addItem(menuMusicHeaderItem)
+
+        menuPlayPauseItem.target = self
+        menuPlayPauseItem.action = #selector(musicTogglePlayPause)
+        menuPrevItem.target = self
+        menuPrevItem.action = #selector(musicPrevious)
+        menuPrevItem.image = menuSymbol("backward.fill")
+        menuNextItem.target = self
+        menuNextItem.action = #selector(musicNext)
+        menuNextItem.image = menuSymbol("forward.fill")
+        let openMusicItem = makeMenuItem(title: "打开 Apple Music", symbol: "music.note", action: #selector(openAppleMusic))
+
+        contextMenu.addItem(menuPlayPauseItem)
+        contextMenu.addItem(menuPrevItem)
+        contextMenu.addItem(menuNextItem)
         contextMenu.addItem(openMusicItem)
         contextMenu.addItem(NSMenuItem.separator())
-        contextMenu.addItem(resetItem)
+
+        // Sound & Volume section
+        let soundHeader = NSMenuItem.sectionHeader(title: "音效与音量")
+        contextMenu.addItem(soundHeader)
+
+        soundMenuItem.target = self
+        soundMenuItem.action = #selector(toggleSound)
         contextMenu.addItem(soundMenuItem)
+
+        let volumeItem = NSMenuItem()
+        volumeItem.view = buildVolumeSliderView()
+        contextMenu.addItem(volumeItem)
         contextMenu.addItem(NSMenuItem.separator())
+
+        // Quit
+        let quitItem = makeMenuItem(title: "退出 NotchCat", symbol: "power", action: #selector(quitApp), keyEquivalent: "q")
         contextMenu.addItem(quitItem)
+
+        refreshMenuState()
+    }
+
+    private func makeMenuItem(title: String, symbol: String, action: Selector, keyEquivalent: String = "") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
+        item.target = self
+        item.image = menuSymbol(symbol)
+        return item
+    }
+
+    private func menuSymbol(_ name: String) -> NSImage? {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
+        return NSImage(systemSymbolName: name, accessibilityDescription: name)?.withSymbolConfiguration(cfg)
+    }
+
+    private func buildVolumeSliderView() -> NSView {
+        let row = NSView(frame: NSRect(x: 0, y: 0, width: 228, height: 30))
+
+        volumeIconButton.frame = NSRect(x: 16, y: 4, width: 22, height: 22)
+        volumeIconButton.isBordered = false
+        volumeIconButton.imagePosition = .imageOnly
+        volumeIconButton.target = self
+        volumeIconButton.action = #selector(toggleSound)
+
+        volumeSlider.frame = NSRect(x: 42, y: 5, width: 134, height: 20)
+        volumeSlider.controlSize = .small
+        volumeSlider.isContinuous = true
+        volumeSlider.target = self
+        volumeSlider.action = #selector(volumeSliderChanged(_:))
+
+        volumeValueLabel.frame = NSRect(x: 180, y: 7, width: 36, height: 16)
+        volumeValueLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        volumeValueLabel.textColor = .secondaryLabelColor
+        volumeValueLabel.alignment = .right
+
+        row.addSubview(volumeIconButton)
+        row.addSubview(volumeSlider)
+        row.addSubview(volumeValueLabel)
+        return row
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshMenuState()
+    }
+
+    private func refreshMenuState() {
+        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0.01"
+        menuHeaderItem.title = "NotchCat v\(ver) · \(store.snapshot.state.label)"
+
+        let m = music.info
+        if !m.title.isEmpty {
+            let shortTitle = m.title.count > 18 ? String(m.title.prefix(17)) + "…" : m.title
+            menuMusicHeaderItem.title = m.isPlaying ? "正在播放 · \(shortTitle)" : "已暂停 · \(shortTitle)"
+        } else {
+            menuMusicHeaderItem.title = "Apple Music · 未在播放"
+        }
+        menuPlayPauseItem.title = m.isPlaying ? "暂停播放" : "播放音乐"
+        menuPlayPauseItem.image = menuSymbol(m.isPlaying ? "pause.fill" : "play.fill")
+        menuPrevItem.isEnabled = m.isRunning
+        menuNextItem.isEnabled = m.isRunning
+
+        let effectiveVol = sounds.isEnabled ? Int((sounds.volume * 100.0).rounded()) : 0
+        soundMenuItem.state = (sounds.isEnabled && sounds.volume > 0.005) ? .on : .off
+        soundMenuItem.image = menuSymbol(volumeSymbolName(for: effectiveVol))
+        volumeSlider.doubleValue = Double(effectiveVol)
+        volumeValueLabel.stringValue = "\(effectiveVol)%"
+        volumeIconButton.image = menuSymbol(volumeSymbolName(for: effectiveVol))
+    }
+
+    private func volumeSymbolName(for percent: Int) -> String {
+        if percent <= 0 { return "speaker.slash.fill" }
+        if percent < 35 { return "speaker.wave.1.fill" }
+        if percent < 70 { return "speaker.wave.2.fill" }
+        return "speaker.wave.3.fill"
     }
 
     private func setupNotifications() {
@@ -1057,10 +1169,33 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     }
 
     @objc private func toggleSound() {
-        sounds.isEnabled.toggle()
-        soundMenuItem.state = sounds.isEnabled ? .on : .off
-        if sounds.isEnabled {
-            sounds.play(.love)
+        if !sounds.isEnabled || sounds.volume <= 0.005 {
+            sounds.isEnabled = true
+            if sounds.volume <= 0.005 {
+                sounds.volume = 0.70
+            }
+            refreshMenuState()
+            sounds.play(.open, ignoreCooldown: true)
+        } else {
+            sounds.isEnabled = false
+            refreshMenuState()
+        }
+    }
+
+    @objc private func volumeSliderChanged(_ sender: NSSlider) {
+        let pct = Int(sender.doubleValue.rounded())
+        let norm = Float(pct) / 100.0
+        sounds.volume = norm
+        sounds.isEnabled = pct > 0
+        volumeValueLabel.stringValue = "\(pct)%"
+        let sym = menuSymbol(volumeSymbolName(for: pct))
+        volumeIconButton.image = sym
+        soundMenuItem.image = sym
+        soundMenuItem.state = pct > 0 ? .on : .off
+
+        // Play a soft live preview chime when user finishes dragging the slider
+        if let ev = NSApp.currentEvent, ev.type == .leftMouseUp || ev.type == .keyUp {
+            sounds.play(.open, ignoreCooldown: true)
         }
     }
 

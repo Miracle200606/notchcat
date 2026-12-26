@@ -38,6 +38,7 @@ final class SoundManager {
     }
 
     private static let enabledKey = "NotchCatSoundEnabled"
+    private static let volumeKey = "NotchCatSoundVolume"
 
     private var cachedData: [Effect: Data] = [:]
     private var activeSounds: [NSSound] = []
@@ -52,6 +53,20 @@ final class SoundManager {
         }
         set {
             UserDefaults.standard.set(newValue, forKey: Self.enabledKey)
+        }
+    }
+
+    /// User-configurable master volume in [0.0, 1.0], persisted across launches (default 0.70).
+    var volume: Float {
+        get {
+            if UserDefaults.standard.object(forKey: Self.volumeKey) == nil {
+                return 0.70
+            }
+            return max(0.0, min(1.0, UserDefaults.standard.float(forKey: Self.volumeKey)))
+        }
+        set {
+            let clamped = max(0.0, min(1.0, newValue))
+            UserDefaults.standard.set(clamped, forKey: Self.volumeKey)
         }
     }
 
@@ -70,17 +85,17 @@ final class SoundManager {
         }
     }
 
-    func play(_ effect: Effect) {
-        guard isEnabled else { return }
+    func play(_ effect: Effect, ignoreCooldown: Bool = false) {
+        guard isEnabled, volume > 0.005 else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        if let prev = lastPlayedAt[effect], (now - prev) < effect.cooldown {
+        if !ignoreCooldown, let prev = lastPlayedAt[effect], (now - prev) < effect.cooldown {
             return
         }
         guard let data = cachedData[effect], let sound = NSSound(data: data) else { return }
         lastPlayedAt[effect] = now
 
         activeSounds.removeAll { !$0.isPlaying }
-        sound.volume = effect.defaultVolume
+        sound.volume = max(0.0, min(1.0, effect.defaultVolume * volume))
         activeSounds.append(sound)
         sound.play()
     }
