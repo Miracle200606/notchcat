@@ -1,10 +1,8 @@
 import AppKit
 
 /// Lightweight sound player backed by AppKit `NSSound`.
-/// Resolution order per effect:
-/// 1. Local app bundle `Resources/sounds/<name>.wav` (if user bundled custom/Coucou sounds locally)
-/// 2. Runtime Coucou sound pack at `/Applications/Coucou.app/Contents/Resources/sounds/<name>.wav`
-/// 3. Built-in procedural soft PCM chime fallback (ensures open-source builds work out of the box with zero third-party assets!)
+/// Loads the original NotchCat WAV pack from `Resources/sounds/` (MIT License),
+/// with an in-memory PCM fallback if sound assets are ever missing.
 final class SoundManager {
     enum Effect: String, CaseIterable {
         case open
@@ -40,7 +38,6 @@ final class SoundManager {
     }
 
     private static let enabledKey = "NotchCatSoundEnabled"
-    private static let coucouFallbackDir = URL(fileURLWithPath: "/Applications/Coucou.app/Contents/Resources/sounds", isDirectory: true)
 
     private var cachedData: [Effect: Data] = [:]
     private var activeSounds: [NSSound] = []
@@ -66,11 +63,6 @@ final class SoundManager {
         for effect in Effect.allCases {
             if let url = Bundle.main.url(forResource: effect.rawValue, withExtension: "wav", subdirectory: "sounds"),
                let data = try? Data(contentsOf: url) {
-                cachedData[effect] = data
-                continue
-            }
-            let coucouURL = Self.coucouFallbackDir.appendingPathComponent("\(effect.rawValue).wav")
-            if let data = try? Data(contentsOf: coucouURL) {
                 cachedData[effect] = data
                 continue
             }

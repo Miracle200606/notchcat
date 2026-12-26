@@ -9,11 +9,5 @@ build/
 .LSOverride
 ._*
 
-# Local/third-party sound packs (not redistributed in open-source repo;
-# SoundManager includes built-in procedural fallback chimes and auto-detects local packs)
-Resources/sounds/*.wav
-Resources/sounds/*.mp3
-Resources/sounds/*.m4a
-
 # Internal design scratch & review notes
 docs/designs/

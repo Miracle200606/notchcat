@@ -13,9 +13,9 @@
 - **Apple Music 联动与摇头律动**
   - 通过 `DistributedNotificationCenter`（`com.apple.Music.playerInfo`）零轮询实时同步播放状态、曲名、歌手与专辑封面（未打开 Apple Music 时绝不自动拉起）。
   - 播放音乐时小猫随节拍自然**摇头晃脑**并冒出浮动像素音符 `♪`；展开卡片内置紧凑控制栏，支持**上一首 / 播放暂停 / 下一首**与一键唤起 Apple Music。
-- **轻巧音效系统**
-  - 支持展开、收回、思考、干活、完成、出错、摸猫音效；右键菜单一键开关（状态持久化）。
-  - 内置零依赖纯代码合成柔和提示音；如本机已安装自定义或第三方本地音效包，也可放入 `Resources/sounds/`（不随仓库分发）自动加载。
+- **原创轻巧音效系统**
+  - 内置 7 个原创 48 kHz 立体声 WAV 音效（暖卡林巴/木琴 + 轻柔泡泡滑音 + 摸猫呼噜颤音，由 [scripts/generate-sounds.py](scripts/generate-sounds.py) 纯代码生成，MIT 开源零版权依赖）。
+  - 收起态后台状态切换保持静默不打扰其他应用，右键菜单一键开关音效（状态持久化）。
 - **极致轻量与隐私边界**
   - 无 Electron、无 Xcode 工程依赖，仅用 `CommandLineTools` 编译，二进制仅几百 KB。
   - Hook 仅注册 `PreInvocation`、`PostToolUse`、`PostInvocation`、`Stop`（不注册 `PreToolUse`，绝不拦截审批）；仅监听 `0700`/`0600` 私有 Unix Domain Socket，无联网、无遥测、不落盘日志。
