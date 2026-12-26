@@ -110,8 +110,8 @@ final class CatView: NSView {
     }
 
     private static let palette: [Character: CGColor] = [
-        "O": NSColor(calibratedRed: 0.14, green: 0.11, blue: 0.165, alpha: 1).cgColor, // rich glossy espresso-plum eye
-        "U": NSColor(calibratedRed: 0.28, green: 0.22, blue: 0.33, alpha: 1).cgColor,  // soft lower-eye plum sheen
+        "O": NSColor(calibratedRed: 0.133, green: 0.102, blue: 0.157, alpha: 1).cgColor, // rich glossy espresso-plum iris
+        "U": NSColor(calibratedRed: 0.337, green: 0.259, blue: 0.400, alpha: 1).cgColor, // warm violet-plum lower iris sparkle glow
         "M": NSColor(calibratedRed: 0.46, green: 0.31, blue: 0.275, alpha: 1).cgColor, // warm soft cocoa mouth
         "R": NSColor(calibratedRed: 0.93, green: 0.53, blue: 0.62, alpha: 1).cgColor,  // happy pink tongue
         "W": NSColor(calibratedRed: 0.976, green: 0.949, blue: 0.902, alpha: 1).cgColor, // warm creamy white fur
@@ -229,8 +229,8 @@ final class CatView: NSView {
         drawPixel(ctx, ox: ox, oy: oy, px: px, x: 1, y: 13, color: shadow)
         drawPixel(ctx, ox: ox, oy: oy, px: px, x: 20, y: 11, color: shadow)
 
-        // Glossy kawaii eyes (closer framing: cols 5..8 and 13..16, symmetric around nose cols 10..11!)
-        drawPixelEyes(ctx, ox: ox, oy: oy, px: px, left: (x: 5, y: 9), right: (x: 13, y: 9))
+        // Big, bright, innocent 4×4 kawaii eyes (cols 5..8 & 13..16, rows 8..11, symmetric around nose cols 10..11!)
+        drawPixelEyes(ctx, ox: ox, oy: oy, px: px, left: (x: 5, y: 8), right: (x: 13, y: 8))
 
         // Cozy centered cat mouth directly under pink nose (cols 10..11)
         drawPixelMouth(ctx, ox: ox, oy: oy, px: px, noseLeftX: 10, y: 13)
@@ -370,113 +370,83 @@ final class CatView: NSView {
     private func drawPixelEyes(_ ctx: CGContext, ox: CGFloat, oy: CGFloat, px: CGFloat, left: (x: Int, y: Int), right: (x: Int, y: Int)) {
         let dark = Self.palette["O"]!
         let sheen = Self.palette["U"]!
-        let fur = Self.palette["W"]!
-        let lidShadow = Self.palette["S"]!
         let eyeWhite = Self.palette["E"]!
 
         if state == .done {
+            // Big joyful curved `^ ^` smiling eyes
             for o in [left, right] {
-                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x, y: o.y + 1, color: dark)
-                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 1, y: o.y, color: dark)
-                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 2, y: o.y, color: dark)
-                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 3, y: o.y + 1, color: dark)
+                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x, y: o.y + 2, color: dark)
+                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 1, y: o.y + 1, color: dark)
+                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 2, y: o.y + 1, color: dark)
+                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 3, y: o.y + 2, color: dark)
             }
             return
         }
 
         if state == .error {
+            // Crisp expressive `> <` startled eyes
             for (idx, o) in [left, right].enumerated() {
                 if idx == 0 {
-                    drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 1, y: o.y, color: dark)
-                    drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 2, y: o.y + 1, color: dark)
-                    drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 1, y: o.y + 2, color: dark)
-                } else {
-                    drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 2, y: o.y, color: dark)
                     drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 1, y: o.y + 1, color: dark)
                     drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 2, y: o.y + 2, color: dark)
+                    drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 1, y: o.y + 3, color: dark)
+                } else {
+                    drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 2, y: o.y + 1, color: dark)
+                    drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 1, y: o.y + 2, color: dark)
+                    drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 2, y: o.y + 3, color: dark)
                 }
             }
             return
         }
 
         if isBlinking {
+            // Centered gentle closed blink line across the middle of the 4×4 eye
             for o in [left, right] {
                 for dx in 0..<4 {
-                    drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + dx, y: o.y + 1, color: dark)
+                    drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + dx, y: o.y + 2, color: dark)
                 }
             }
             return
         }
 
-        if state == .thinking {
-            // Adorable half-lidded thoughtful eyes that STILL smoothly track the mouse cursor!
-            for o in [left, right] {
-                // Soft warm upper eyelid crease
-                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 1, y: o.y, color: lidShadow)
-                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 2, y: o.y, color: lidShadow)
+        // Big, round, innocent 4×4 sparkling kitten eyes for idle, working, AND thinking!
+        // In `.thinking`, eyes stay wide and bright (zero sneaky squinting!) with a subtle curious upward gaze bias
+        // while still smoothly tracking the mouse cursor.
+        let effectiveGazeX = gazeX
+        let effectiveGazeY: CGFloat = state == .thinking ? min(1.0, gazeY + 0.30) : gazeY
 
-                // Crisp 4×2 white eye window below lid
-                let sx = ox + CGFloat(o.x) * px
-                let sy = oy + CGFloat(o.y + 1) * px
-                let sw = 4.0 * px
-                let sh = 2.0 * px
-                ctx.setFillColor(eyeWhite)
-                ctx.fill(CGRect(x: sx, y: sy, width: sw, height: sh))
-
-                // Glossy 2.75×2.0 pupil tracking cursor horizontally (with subtle vertical peek, snapped to 0.5pt!)
-                let pw = (2.75 * px).rounded()
-                let ph = (1.85 * px).rounded()
-                let maxOffX = (sw - pw) * 0.5
-                let maxOffY = max(0, (sh - ph) * 0.5)
-                let pxX = ((sx + maxOffX + gazeX * maxOffX) * 2.0).rounded() / 2.0
-                let pxY = ((sy + maxOffY - gazeY * maxOffY) * 2.0).rounded() / 2.0
-
-                ctx.setFillColor(dark)
-                ctx.fill(CGRect(x: pxX, y: pxY, width: pw, height: ph))
-
-                // Locked sparkle pixel in top-left of pupil
-                ctx.setFillColor(eyeWhite)
-                ctx.fill(CGRect(x: pxX + 0.5, y: pxY + 0.5, width: px, height: px))
-            }
-            return
-        }
-
-        // Idle & Working: large glossy kawaii dark-plum eyes with rounded outer-top corner + smooth cursor gaze!
-        for (idx, o) in [left, right].enumerated() {
+        for o in [left, right] {
             let sx = ox + CGFloat(o.x) * px
             let sy = oy + CGFloat(o.y) * px
             let sw = 4.0 * px
-            let sh = 3.0 * px
+            let sh = 4.0 * px
 
             ctx.setFillColor(eyeWhite)
             ctx.fill(CGRect(x: sx, y: sy, width: sw, height: sh))
 
-            // Glossy 2.75×2.75 dark iris gliding smoothly inside the 4×3 eye box (snapped to 0.5pt)
-            let pw = (2.75 * px).rounded()
-            let ph = (2.75 * px).rounded()
+            // Large glossy 3.25×3.25 iris gliding smoothly inside the 4×4 window (snapped to 0.5pt Retina pixel)
+            let pw = (3.25 * px).rounded()
+            let ph = (3.25 * px).rounded()
             let maxOffX = (sw - pw) * 0.5
             let maxOffY = (sh - ph) * 0.5
-            let pxX = ((sx + maxOffX + gazeX * maxOffX) * 2.0).rounded() / 2.0
-            let pxY = ((sy + maxOffY - gazeY * maxOffY) * 2.0).rounded() / 2.0
+            let pxX = ((sx + maxOffX + effectiveGazeX * maxOffX) * 2.0).rounded() / 2.0
+            let pxY = ((sy + maxOffY - effectiveGazeY * maxOffY) * 2.0).rounded() / 2.0
 
             ctx.setFillColor(dark)
             ctx.fill(CGRect(x: pxX, y: pxY, width: pw, height: ph))
 
-            // Soft warm lower-right reflection inside iris
-            let sheenSize = (0.75 * px).rounded()
+            // Soft warm violet-plum lower iris crescent glow
+            let glowH = (0.75 * px).rounded()
+            let glowInset = (0.5 * px).rounded()
             ctx.setFillColor(sheen)
-            ctx.fill(CGRect(x: pxX + pw - sheenSize, y: pxY + ph - sheenSize, width: sheenSize, height: sheenSize))
+            ctx.fill(CGRect(x: pxX + glowInset, y: pxY + ph - glowH, width: pw - glowInset * 2.0, height: glowH))
 
-            // Crisp bright top-left eye sparkle locked rigidly to pupil
+            // Dual rigid-locked eye sparkles: bright primary upper-left + cute secondary lower-right catchlight
+            let hi1 = (1.125 * px * 2.0).rounded() / 2.0
+            let hi2 = (0.625 * px * 2.0).rounded() / 2.0
             ctx.setFillColor(eyeWhite)
-            ctx.fill(CGRect(x: pxX + 0.5, y: pxY + 0.5, width: px, height: px))
-
-            // Softly round outer-top corner with cream fur so eyes look warm & oval, never boxy!
-            if idx == 0 {
-                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x, y: o.y, color: fur)
-            } else {
-                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 3, y: o.y, color: fur)
-            }
+            ctx.fill(CGRect(x: pxX + 1.0, y: pxY + 1.0, width: hi1, height: hi1))
+            ctx.fill(CGRect(x: pxX + pw - hi2 - 1.0, y: pxY + ph - hi2 - 1.0, width: hi2, height: hi2))
         }
     }
 
