@@ -815,8 +815,9 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate {
         updateElapsedText()
         refreshPillDotColor()
 
-        // Play Coucou sound only on genuine state transitions (never on initial app boot or duplicate tool ticks)
-        if let prevState, prevState != snapshot.state, !screenAsleep {
+        // Play state sound ONLY while the card is expanded so background status changes never
+        // interrupt immersion in other apps while resting in the notch.
+        if let prevState, prevState != snapshot.state, isExpanded, !screenAsleep {
             switch snapshot.state {
             case .thinking: sounds.play(.think)
             case .working:  sounds.play(.work)
