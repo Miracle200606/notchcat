@@ -44,6 +44,10 @@ open -a /Applications/NotchCat.app
 
 接入后新开一个 Antigravity 会话（或重启一次 Antigravity）即可实时联动。
 
+- **全像素视觉与自动提醒**
+  - 内置开源 [Fusion Pixel 12px Proportional](https://github.com/TakWolf/fusion-pixel-font)（SIL OFL 1.1）中英日韩像素字体，全卡片按 `12 pt` 整数像素网格排版，与像素猫与黑白 Apple Music 图标浑然一体。
+  - Antigravity 一轮思考与执行全部完成（`done`）时，卡片自动静默展开 `4.8 s`，方便一键点击「打开 Antigravity」切回查看结果（不打断其他应用声音沉浸感）。
+
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目代码基于 [MIT License](LICENSE) 开源；内置字体 [Fusion Pixel Font](Resources/fonts/OFL-fusion-pixel.txt) 遵循 SIL Open Font License 1.1。

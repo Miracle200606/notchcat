@@ -126,8 +126,8 @@ final class CatView: NSView {
         "L": NSColor(calibratedRed: 0.64, green: 0.67, blue: 0.76, alpha: 1).cgColor,  // mini keyboard keycaps
         "C": NSColor(calibratedRed: 0.96, green: 0.93, blue: 1.00, alpha: 1).cgColor,  // crisp lavender-white highlight
         "T": NSColor(calibratedRed: 0.69, green: 0.54, blue: 1.00, alpha: 1).cgColor,  // vibrant lavender `?`
-        "N": NSColor(calibratedRed: 0.98, green: 0.30, blue: 0.44, alpha: 1).cgColor,  // Apple Music coral-pink `♪`
-        "Q": NSColor(calibratedRed: 1.00, green: 0.72, blue: 0.78, alpha: 1).cgColor,  // soft music note sparkle
+        "N": NSColor(calibratedWhite: 0.92, alpha: 1).cgColor,                         // monochrome crisp white pixel `♪`
+        "Q": NSColor(calibratedWhite: 0.62, alpha: 1).cgColor,                         // monochrome silver note shade
     ]
 
     // Refined 24×21 plump kawaii calico-cream kitten:

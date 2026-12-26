@@ -20,6 +20,8 @@
     <string>1001</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>NotchCat 需要访问 Apple Music 以显示正在播放的曲目并支持播放、暂停与切歌控制。</string>
+    <key>ATSApplicationFontsPath</key>
+    <string>fonts</string>
     <key>LSUIElement</key>
     <true/>
     <key>LSMinimumSystemVersion</key>

@@ -12,10 +12,11 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private static let pillBottomRadius: CGFloat = 11
     private static let cardBottomRadius: CGFloat = 22
     private static let cardTotalWidth: CGFloat = 312
-    private static let cardDropBelowBar: CGFloat = 180
+    private static let cardDropBelowBar: CGFloat = 184
     private static let panelWidth: CGFloat = 372
-    private static let panelHeight: CGFloat = 240
+    private static let panelHeight: CGFloat = 244
     private static let hoverLeaveDelay: TimeInterval = 0.90 // grace delay before folding back
+    private static let doneAutoHoldDelay: TimeInterval = 4.80 // hold auto-expanded done card for quick click
 
     private static let catCanonicalWidth: CGFloat = 96.0
     private static let catCanonicalHeight: CGFloat = 84.0
@@ -41,7 +42,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private let elapsedLabel = NSTextField(labelWithString: "耗时：--:--")
     private let musicBar = NSView()
     private let musicArtworkView = AnimatedArtworkView()
-    private let musicArtworkBadge = NSTextField(labelWithString: "♪")
+    private let musicArtworkIcon = NSImageView()
     private let musicTitleLabel = NSTextField(labelWithString: "Apple Music")
     private let musicArtistLabel = NSTextField(labelWithString: "未在播放 · 点 ▶ 启动")
     private let musicPrevButton = AnimatedPillButton(title: "", target: nil, action: nil)
@@ -81,6 +82,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
 
     private var hoverOpenWork: DispatchWorkItem?
     private var hoverCloseWork: DispatchWorkItem?
+    private var autoCloseWork: DispatchWorkItem?
     private var frameTimer: Timer?
     private var elapsedTimer: Timer?
     private var lastTickTime: TimeInterval = ProcessInfo.processInfo.systemUptime
@@ -179,18 +181,19 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         stateBadgeDot.wantsLayer = true
         stateBadgeDot.layer?.cornerRadius = 3.5
 
-        stateLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        PixelFont.registerIfNeeded()
+        stateLabel.font = PixelFont.ofSize(12)
         stateLabel.textColor = .white
 
-        toolLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        toolLabel.textColor = NSColor(calibratedWhite: 0.72, alpha: 1)
+        toolLabel.font = PixelFont.ofSize(12)
+        toolLabel.textColor = NSColor(calibratedWhite: 0.74, alpha: 1)
         toolLabel.lineBreakMode = .byTruncatingMiddle
         toolLabel.maximumNumberOfLines = 1
 
-        elapsedLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        elapsedLabel.textColor = NSColor(calibratedWhite: 0.50, alpha: 1)
+        elapsedLabel.font = PixelFont.ofSize(12)
+        elapsedLabel.textColor = NSColor(calibratedWhite: 0.52, alpha: 1)
 
-        // Sleek Apple Music mini-player bar
+        // Sleek monochrome Apple Music mini-player bar
         musicBar.wantsLayer = true
         musicBar.layer?.cornerRadius = 11
         musicBar.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor
@@ -198,20 +201,22 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         musicArtworkView.wantsLayer = true
         musicArtworkView.layer?.cornerRadius = 7
         musicArtworkView.layer?.masksToBounds = true
-        musicArtworkView.layer?.backgroundColor = NSColor(calibratedRed: 0.98, green: 0.30, blue: 0.44, alpha: 0.22).cgColor
+        musicArtworkView.layer?.backgroundColor = NSColor.white.cgColor
         musicArtworkView.imageScaling = .scaleProportionallyUpOrDown
 
-        musicArtworkBadge.font = NSFont.systemFont(ofSize: 14, weight: .bold)
-        musicArtworkBadge.textColor = NSColor(calibratedRed: 0.99, green: 0.36, blue: 0.49, alpha: 1)
-        musicArtworkBadge.alignment = .center
+        let noteCfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .bold)
+        musicArtworkIcon.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: "Apple Music")?
+            .withSymbolConfiguration(noteCfg)
+        musicArtworkIcon.contentTintColor = .black
+        musicArtworkIcon.imageScaling = .scaleProportionallyDown
 
-        musicTitleLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        musicTitleLabel.font = PixelFont.ofSize(12)
         musicTitleLabel.textColor = .white
         musicTitleLabel.lineBreakMode = .byTruncatingTail
         musicTitleLabel.maximumNumberOfLines = 1
 
-        musicArtistLabel.font = NSFont.systemFont(ofSize: 10, weight: .regular)
-        musicArtistLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1)
+        musicArtistLabel.font = PixelFont.ofSize(12)
+        musicArtistLabel.textColor = NSColor(calibratedWhite: 0.56, alpha: 1)
         musicArtistLabel.lineBreakMode = .byTruncatingTail
         musicArtistLabel.maximumNumberOfLines = 1
 
@@ -253,7 +258,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         cardContent.addSubview(elapsedLabel)
         cardContent.addSubview(musicBar)
         musicBar.addSubview(musicArtworkView)
-        musicArtworkView.addSubview(musicArtworkBadge)
+        musicArtworkView.addSubview(musicArtworkIcon)
         musicBar.addSubview(musicTitleLabel)
         musicBar.addSubview(musicArtistLabel)
         musicBar.addSubview(musicPrevButton)
@@ -279,7 +284,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         button.isBordered = false
         button.wantsLayer = true
         button.disableDefaultHighlight()
-        button.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        button.font = PixelFont.ofSize(12)
         button.contentTintColor = primary ? .black : NSColor(calibratedWhite: 0.88, alpha: 1)
         button.layer?.cornerRadius = 9
         button.hoverScale = 1.03
@@ -526,7 +531,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         let barCenterY = Self.panelHeight - barHeight / 2.0
 
         let expandedHeadX = r1.minX + 16.0 + 44.0
-        let expandedHeadY = r1.minY + 174.0 - 34.0
+        let expandedHeadY = r1.minY + 178.0 - 34.0
 
         let headX = restingHeadX + (expandedHeadX - restingHeadX) * wt
         let headY = barCenterY + (expandedHeadY - barCenterY) * dtShape
@@ -586,27 +591,27 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         cardContent.alphaValue = contentAlpha
         cardContent.isHidden = contentAlpha < 0.02
 
-        // Top section: status badge, tool, elapsed (beside cat)
-        stateBadge.frame = NSRect(x: 120, y: contentH - 36, width: 84, height: 22)
+        // Top section: status badge, tool, elapsed (beside cat, aligned for crisp 12pt Fusion Pixel)
+        stateBadge.frame = NSRect(x: 120, y: contentH - 36, width: 88, height: 22)
         stateBadgeDot.frame = NSRect(x: 8, y: 7.5, width: 7, height: 7)
-        stateLabel.frame = NSRect(x: 20, y: 2.5, width: 58, height: 17)
-        toolLabel.frame = NSRect(x: 120, y: contentH - 64, width: cardW - 136, height: 18)
-        elapsedLabel.frame = NSRect(x: 120, y: contentH - 83, width: cardW - 136, height: 16)
+        stateLabel.frame = NSRect(x: 20, y: 3.5, width: 62, height: 15)
+        toolLabel.frame = NSRect(x: 120, y: contentH - 63, width: cardW - 136, height: 17)
+        elapsedLabel.frame = NSRect(x: 120, y: contentH - 83, width: cardW - 136, height: 17)
 
-        // Middle section: sleek Apple Music mini-player bar (subtle staggered slide-in on expand!)
+        // Middle section: sleek monochrome Apple Music mini-player bar (42pt for crisp 2-line 12pt pixel font)
         let barW = cardW - 32
         let musicPhaseIn = max(0, min(1, (dt - 0.22) / 0.72))
         let musicEase = 1.0 - pow(1.0 - musicPhaseIn, 3.0)
         let musicShiftY = (1.0 - musicEase) * 8.0
-        setFrameIfNeeded(musicBar, NSRect(x: 16, y: 48 + musicShiftY, width: barW, height: 38))
+        setFrameIfNeeded(musicBar, NSRect(x: 16, y: 48 + musicShiftY, width: barW, height: 42))
         musicBar.alphaValue = musicEase
-        setFrameIfNeeded(musicArtworkView, NSRect(x: 6, y: 5, width: 28, height: 28))
-        setFrameIfNeeded(musicArtworkBadge, NSRect(x: 0, y: 4, width: 28, height: 20))
-        setFrameIfNeeded(musicTitleLabel, NSRect(x: 41, y: 19, width: barW - 128, height: 15))
-        setFrameIfNeeded(musicArtistLabel, NSRect(x: 41, y: 5, width: barW - 128, height: 13))
-        setFrameIfNeeded(musicPrevButton, NSRect(x: barW - 84, y: 7, width: 24, height: 24))
-        setFrameIfNeeded(musicPlayPauseButton, NSRect(x: barW - 58, y: 6, width: 26, height: 26))
-        setFrameIfNeeded(musicNextButton, NSRect(x: barW - 30, y: 7, width: 24, height: 24))
+        setFrameIfNeeded(musicArtworkView, NSRect(x: 6, y: 6, width: 30, height: 30))
+        setFrameIfNeeded(musicArtworkIcon, NSRect(x: 5, y: 5, width: 20, height: 20))
+        setFrameIfNeeded(musicTitleLabel, NSRect(x: 43, y: 21, width: barW - 130, height: 16))
+        setFrameIfNeeded(musicArtistLabel, NSRect(x: 43, y: 5, width: barW - 130, height: 15))
+        setFrameIfNeeded(musicPrevButton, NSRect(x: barW - 84, y: 9, width: 24, height: 24))
+        setFrameIfNeeded(musicPlayPauseButton, NSRect(x: barW - 58, y: 8, width: 26, height: 26))
+        setFrameIfNeeded(musicNextButton, NSRect(x: barW - 30, y: 9, width: 24, height: 24))
 
         // Bottom section: primary actions (subtle staggered cascade behind music bar!)
         let btnPhaseIn = max(0, min(1, (dt - 0.30) / 0.68))
@@ -624,12 +629,13 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         }
     }
 
-    private func setExpanded(_ expand: Bool) {
+    private func setExpanded(_ expand: Bool, silent: Bool = false) {
         guard expand != isExpanded else { return }
         isExpanded = expand
         hoverOpenWork?.cancel(); hoverOpenWork = nil
         hoverCloseWork?.cancel(); hoverCloseWork = nil
-        if !screenAsleep {
+        autoCloseWork?.cancel(); autoCloseWork = nil
+        if !screenAsleep && !silent {
             sounds.play(expand ? .open : .close)
         }
 
@@ -743,6 +749,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         stopElapsedTimer()
         hoverOpenWork?.cancel(); hoverOpenWork = nil
         hoverCloseWork?.cancel(); hoverCloseWork = nil
+        autoCloseWork?.cancel(); autoCloseWork = nil
     }
 
     private func tick() {
@@ -831,6 +838,8 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         hoverOpenWork?.cancel(); hoverOpenWork = nil
         hoverCloseWork?.cancel(); hoverCloseWork = nil
         if inside {
+            // User moved onto the card (including auto-expanded done card): cancel any auto-close timer
+            autoCloseWork?.cancel(); autoCloseWork = nil
             guard !isExpanded else { return }
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.pointerInside, !self.isExpanded else { return }
@@ -840,6 +849,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
         } else {
             guard isExpanded else { return }
+            autoCloseWork?.cancel(); autoCloseWork = nil
             // 0.9s grace period before smoothly collapsing back!
             let work = DispatchWorkItem { [weak self] in
                 guard let self, !self.pointerInside, self.isExpanded else { return }
@@ -853,6 +863,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private func apply(snapshot: SessionSnapshot) {
         let prevState = lastAppliedState
         lastAppliedState = snapshot.state
+        let wasExpanded = isExpanded
 
         heroCat.state = snapshot.state
         let dotColor = dotNSColor(for: snapshot.state)
@@ -863,9 +874,9 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         updateElapsedText()
         refreshPillDotColor()
 
-        // Play state sound ONLY while the card is expanded so background status changes never
-        // interrupt immersion in other apps while resting in the notch.
-        if let prevState, prevState != snapshot.state, isExpanded, !screenAsleep {
+        // Play state sound ONLY while the card was already expanded by the user so background
+        // status changes never interrupt immersion in other apps while resting in the notch.
+        if let prevState, prevState != snapshot.state, wasExpanded, !screenAsleep {
             switch snapshot.state {
             case .thinking: sounds.play(.think)
             case .working:  sounds.play(.work)
@@ -873,6 +884,22 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             case .error:    sounds.play(.error)
             case .idle:     break
             }
+        }
+
+        // Auto-expand silently when Antigravity finishes a turn so the user can immediately click "打开 Antigravity"
+        if let prevState, prevState != .done, snapshot.state == .done, !screenAsleep {
+            if !isExpanded {
+                setExpanded(true, silent: true)
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, !self.pointerInside, self.isExpanded else { return }
+                    self.setExpanded(false, silent: true)
+                }
+                autoCloseWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.doneAutoHoldDelay, execute: work)
+            }
+        } else if snapshot.state == .thinking || snapshot.state == .working {
+            autoCloseWork?.cancel()
+            autoCloseWork = nil
         }
     }
 
@@ -892,10 +919,12 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
 
         if let art = musicInfo.artwork {
             musicArtworkView.image = art
-            musicArtworkBadge.isHidden = true
+            musicArtworkView.layer?.backgroundColor = NSColor(calibratedWhite: 0.14, alpha: 1).cgColor
+            musicArtworkIcon.isHidden = true
         } else {
             musicArtworkView.image = nil
-            musicArtworkBadge.isHidden = false
+            musicArtworkView.layer?.backgroundColor = NSColor.white.cgColor
+            musicArtworkIcon.isHidden = false
         }
 
         let symbolName = musicInfo.isPlaying ? "pause.fill" : "play.fill"
@@ -906,13 +935,15 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         }
         lastMusicPlayingState = musicInfo.isPlaying
         musicBar.layer?.backgroundColor = musicInfo.isPlaying
-            ? NSColor(calibratedRed: 0.98, green: 0.30, blue: 0.44, alpha: 0.14).cgColor
+            ? NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
             : NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor
+        musicBar.layer?.borderWidth = musicInfo.isPlaying ? 1.0 : 0.0
+        musicBar.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
     }
 
     private func refreshPillDotColor() {
         if store.snapshot.state == .idle && music.info.isPlaying {
-            pillDot.layer?.backgroundColor = NSColor(calibratedRed: 0.98, green: 0.30, blue: 0.44, alpha: 1).cgColor
+            pillDot.layer?.backgroundColor = NSColor.white.cgColor
         } else {
             pillDot.layer?.backgroundColor = dotNSColor(for: store.snapshot.state).cgColor
         }

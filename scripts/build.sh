@@ -32,6 +32,13 @@ if [ -d "$ROOT_DIR/Resources/sounds" ] && ls "$ROOT_DIR"/Resources/sounds/*.wav 
     mkdir -p "$APP_BUNDLE/Contents/Resources/sounds"
     cp "$ROOT_DIR"/Resources/sounds/*.wav "$APP_BUNDLE/Contents/Resources/sounds/"
 fi
+if [ -d "$ROOT_DIR/Resources/fonts" ] && ls "$ROOT_DIR"/Resources/fonts/*.ttf >/dev/null 2>&1; then
+    mkdir -p "$APP_BUNDLE/Contents/Resources/fonts"
+    cp "$ROOT_DIR"/Resources/fonts/*.ttf "$APP_BUNDLE/Contents/Resources/fonts/"
+    if [ -f "$ROOT_DIR/Resources/fonts/OFL-fusion-pixel.txt" ]; then
+        cp "$ROOT_DIR/Resources/fonts/OFL-fusion-pixel.txt" "$APP_BUNDLE/Contents/Resources/fonts/"
+    fi
+fi
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 
 echo "Signing bundle (ad-hoc, inner-to-outer)..."
