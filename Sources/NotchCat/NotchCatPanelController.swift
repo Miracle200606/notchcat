@@ -86,6 +86,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private var currentCatVisualRect = NSRect.zero
 
     private var pointerInside = false
+    private var isMenuOpen = false
     private var screenAsleep = false
 
     private var hoverOpenWork: DispatchWorkItem?
@@ -427,7 +428,26 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        isMenuOpen = true
+        hoverCloseWork?.cancel(); hoverCloseWork = nil
+        autoCloseWork?.cancel(); autoCloseWork = nil
         refreshMenuState()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
+        // Re-evaluate hover state gently after menu closes so card only folds if pointer actually left
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isExpanded, !self.isMenuOpen else { return }
+            let mouse = NSEvent.mouseLocation
+            let active = self.screenRect(for: self.currentExpandedRect()).insetBy(dx: -4, dy: -4)
+            let trigger = self.screenRect(for: self.currentRestingRect()).insetBy(dx: -4, dy: -4)
+            let inside = active.contains(mouse) || trigger.contains(mouse)
+            self.pointerInside = inside
+            if !inside {
+                self.handleHoverChange(inside: false)
+            }
+        }
     }
 
     private func refreshMenuState() {
@@ -811,15 +831,18 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private func installExpandedMonitors() {
         removeExpandedMonitors()
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            guard let self, self.isExpanded else { return }
+            guard let self, self.isExpanded, !self.isMenuOpen else { return }
             let pt = NSEvent.mouseLocation
             let active = self.screenRect(for: self.currentExpandedRect()).insetBy(dx: -8, dy: -6)
             if !active.contains(pt) {
-                DispatchQueue.main.async { self.setExpanded(false) }
+                DispatchQueue.main.async {
+                    guard !self.isMenuOpen else { return }
+                    self.setExpanded(false)
+                }
             }
         }
         escapeKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.isExpanded, event.keyCode == 53 else { return }
+            guard let self, self.isExpanded, !self.isMenuOpen, event.keyCode == 53 else { return }
             DispatchQueue.main.async { self.setExpanded(false) }
         }
     }
@@ -960,11 +983,11 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             hoverOpenWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
         } else {
-            guard isExpanded else { return }
+            guard isExpanded, !isMenuOpen else { return }
             autoCloseWork?.cancel(); autoCloseWork = nil
             // 0.9s grace period before smoothly collapsing back!
             let work = DispatchWorkItem { [weak self] in
-                guard let self, !self.pointerInside, self.isExpanded else { return }
+                guard let self, !self.pointerInside, !self.isMenuOpen, self.isExpanded else { return }
                 self.setExpanded(false)
             }
             hoverCloseWork = work
@@ -986,24 +1009,27 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         updateElapsedText()
         refreshPillDotColor()
 
-        // Play state sound ONLY while the card was already expanded by the user so background
-        // status changes never interrupt immersion in other apps while resting in the notch.
-        if let prevState, prevState != snapshot.state, wasExpanded, !screenAsleep {
-            switch snapshot.state {
-            case .thinking: sounds.play(.think)
-            case .working:  sounds.play(.work)
-            case .done:     sounds.play(.finish)
-            case .error:    sounds.play(.error)
-            case .idle:     break
+        if let prevState, prevState != snapshot.state, !screenAsleep {
+            if snapshot.state == .done {
+                // Gentle 50%-volume completion chime: noticeable cue without breaking immersion!
+                sounds.play(.finish, volumeScale: 0.50)
+            } else if wasExpanded {
+                // Other state sounds play ONLY when the user already has the card expanded
+                switch snapshot.state {
+                case .thinking: sounds.play(.think)
+                case .working:  sounds.play(.work)
+                case .error:    sounds.play(.error)
+                case .idle, .done: break
+                }
             }
         }
 
-        // Auto-expand silently when Antigravity finishes a turn so the user can immediately click "打开 Antigravity"
+        // Auto-expand silently (no open.wav) when Antigravity finishes so the user can click "打开 Antigravity"
         if let prevState, prevState != .done, snapshot.state == .done, !screenAsleep {
             if !isExpanded {
                 setExpanded(true, silent: true)
                 let work = DispatchWorkItem { [weak self] in
-                    guard let self, !self.pointerInside, self.isExpanded else { return }
+                    guard let self, !self.pointerInside, !self.isMenuOpen, self.isExpanded else { return }
                     self.setExpanded(false, silent: true)
                 }
                 autoCloseWork = work

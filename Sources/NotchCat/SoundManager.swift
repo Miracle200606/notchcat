@@ -85,7 +85,7 @@ final class SoundManager {
         }
     }
 
-    func play(_ effect: Effect, ignoreCooldown: Bool = false) {
+    func play(_ effect: Effect, volumeScale: Float = 1.0, ignoreCooldown: Bool = false) {
         guard isEnabled, volume > 0.005 else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if !ignoreCooldown, let prev = lastPlayedAt[effect], (now - prev) < effect.cooldown {
@@ -95,7 +95,7 @@ final class SoundManager {
         lastPlayedAt[effect] = now
 
         activeSounds.removeAll { !$0.isPlaying }
-        sound.volume = max(0.0, min(1.0, effect.defaultVolume * volume))
+        sound.volume = max(0.0, min(1.0, effect.defaultVolume * volume * volumeScale))
         activeSounds.append(sound)
         sound.play()
     }
