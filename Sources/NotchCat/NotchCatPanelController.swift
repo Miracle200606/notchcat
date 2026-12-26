@@ -40,15 +40,16 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate {
     private let toolLabel = NSTextField(labelWithString: "工具：—")
     private let elapsedLabel = NSTextField(labelWithString: "耗时：--:--")
     private let musicBar = NSView()
-    private let musicArtworkView = NSImageView()
+    private let musicArtworkView = AnimatedArtworkView()
     private let musicArtworkBadge = NSTextField(labelWithString: "♪")
     private let musicTitleLabel = NSTextField(labelWithString: "Apple Music")
     private let musicArtistLabel = NSTextField(labelWithString: "未在播放 · 点 ▶ 启动")
-    private let musicPrevButton = NSButton(title: "", target: nil, action: nil)
-    private let musicPlayPauseButton = NSButton(title: "", target: nil, action: nil)
-    private let musicNextButton = NSButton(title: "", target: nil, action: nil)
-    private let openButton = NSButton(title: "打开 Antigravity", target: nil, action: nil)
-    private let quitButton = NSButton(title: "退出", target: nil, action: nil)
+    private let musicPrevButton = AnimatedPillButton(title: "", target: nil, action: nil)
+    private let musicPlayPauseButton = AnimatedPillButton(title: "", target: nil, action: nil)
+    private let musicNextButton = AnimatedPillButton(title: "", target: nil, action: nil)
+    private let openButton = AnimatedPillButton(title: "打开 Antigravity", target: nil, action: nil)
+    private let quitButton = AnimatedPillButton(title: "退出", target: nil, action: nil)
+    private var lastMusicPlayingState: Bool?
 
     private let contextMenu = NSMenu()
     private let soundMenuItem = NSMenuItem(title: "音效", action: nil, keyEquivalent: "")
@@ -226,8 +227,9 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate {
         musicNextButton.target = self
         musicNextButton.action = #selector(musicNext)
 
-        let openMusicTap = NSClickGestureRecognizer(target: self, action: #selector(openAppleMusic))
-        musicArtworkView.addGestureRecognizer(openMusicTap)
+        musicArtworkView.onClick = { [weak self] in
+            self?.openAppleMusic()
+        }
 
         styleButton(openButton, title: "打开 Antigravity", primary: true)
         openButton.target = self
@@ -271,29 +273,47 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate {
         panel.orderFrontRegardless()
     }
 
-    private func styleButton(_ button: NSButton, title: String, primary: Bool) {
+    private func styleButton(_ button: AnimatedPillButton, title: String, primary: Bool) {
         button.title = title
         button.isBordered = false
         button.wantsLayer = true
         button.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        button.contentTintColor = primary ? .black : NSColor(calibratedWhite: 0.86, alpha: 1)
+        button.contentTintColor = primary ? .black : NSColor(calibratedWhite: 0.88, alpha: 1)
         button.layer?.cornerRadius = 9
-        button.layer?.backgroundColor = primary
-            ? NSColor.white.cgColor
-            : NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
+        button.hoverScale = 1.025
+        button.pressScale = 0.96
+        if primary {
+            button.baseBgColor = NSColor(calibratedWhite: 0.96, alpha: 1.0).cgColor
+            button.hoverBgColor = NSColor.white.cgColor
+            button.pressBgColor = NSColor(calibratedWhite: 0.84, alpha: 1.0).cgColor
+        } else {
+            button.baseBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
+            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.24).cgColor
+            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.30).cgColor
+        }
+        button.layer?.backgroundColor = button.baseBgColor
     }
 
-    private func styleMusicControlButton(_ button: NSButton, symbol: String, size: CGFloat, emphasized: Bool) {
+    private func styleMusicControlButton(_ button: AnimatedPillButton, symbol: String, size: CGFloat, emphasized: Bool) {
         button.isBordered = false
         button.wantsLayer = true
         button.imagePosition = .imageOnly
-        button.contentTintColor = emphasized ? .white : NSColor(calibratedWhite: 0.84, alpha: 1)
+        button.contentTintColor = emphasized ? .white : NSColor(calibratedWhite: 0.86, alpha: 1)
         let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: symbol)?.withSymbolConfiguration(cfg)
         button.layer?.cornerRadius = emphasized ? 13 : 12
-        button.layer?.backgroundColor = emphasized
-            ? NSColor(calibratedWhite: 1.0, alpha: 0.16).cgColor
-            : NSColor.clear.cgColor
+        button.hoverScale = 1.12
+        button.pressScale = 0.86
+        if emphasized {
+            button.baseBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.16).cgColor
+            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.28).cgColor
+            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.36).cgColor
+        } else {
+            button.baseBgColor = NSColor.clear.cgColor
+            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.16).cgColor
+            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.26).cgColor
+        }
+        button.layer?.backgroundColor = button.baseBgColor
     }
 
     private func setupMenu() {
@@ -570,20 +590,35 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate {
         toolLabel.frame = NSRect(x: 120, y: contentH - 64, width: cardW - 136, height: 18)
         elapsedLabel.frame = NSRect(x: 120, y: contentH - 83, width: cardW - 136, height: 16)
 
-        // Middle section: sleek Apple Music mini-player bar
+        // Middle section: sleek Apple Music mini-player bar (subtle staggered slide-in on expand!)
         let barW = cardW - 32
-        musicBar.frame = NSRect(x: 16, y: 48, width: barW, height: 38)
-        musicArtworkView.frame = NSRect(x: 6, y: 5, width: 28, height: 28)
-        musicArtworkBadge.frame = NSRect(x: 0, y: 4, width: 28, height: 20)
-        musicTitleLabel.frame = NSRect(x: 41, y: 19, width: barW - 128, height: 15)
-        musicArtistLabel.frame = NSRect(x: 41, y: 5, width: barW - 128, height: 13)
-        musicPrevButton.frame = NSRect(x: barW - 84, y: 7, width: 24, height: 24)
-        musicPlayPauseButton.frame = NSRect(x: barW - 58, y: 6, width: 26, height: 26)
-        musicNextButton.frame = NSRect(x: barW - 30, y: 7, width: 24, height: 24)
+        let musicPhaseIn = max(0, min(1, (dt - 0.22) / 0.72))
+        let musicEase = 1.0 - pow(1.0 - musicPhaseIn, 3.0)
+        let musicShiftY = (1.0 - musicEase) * 8.0
+        setFrameIfNeeded(musicBar, NSRect(x: 16, y: 48 + musicShiftY, width: barW, height: 38))
+        musicBar.alphaValue = musicEase
+        setFrameIfNeeded(musicArtworkView, NSRect(x: 6, y: 5, width: 28, height: 28))
+        setFrameIfNeeded(musicArtworkBadge, NSRect(x: 0, y: 4, width: 28, height: 20))
+        setFrameIfNeeded(musicTitleLabel, NSRect(x: 41, y: 19, width: barW - 128, height: 15))
+        setFrameIfNeeded(musicArtistLabel, NSRect(x: 41, y: 5, width: barW - 128, height: 13))
+        setFrameIfNeeded(musicPrevButton, NSRect(x: barW - 84, y: 7, width: 24, height: 24))
+        setFrameIfNeeded(musicPlayPauseButton, NSRect(x: barW - 58, y: 6, width: 26, height: 26))
+        setFrameIfNeeded(musicNextButton, NSRect(x: barW - 30, y: 7, width: 24, height: 24))
 
-        // Bottom section: primary actions
-        openButton.frame = NSRect(x: 16, y: 12, width: 194, height: 28)
-        quitButton.frame = NSRect(x: cardW - 16 - 78, y: 12, width: 78, height: 28)
+        // Bottom section: primary actions (subtle staggered cascade behind music bar!)
+        let btnPhaseIn = max(0, min(1, (dt - 0.30) / 0.68))
+        let btnEase = 1.0 - pow(1.0 - btnPhaseIn, 3.0)
+        let btnShiftY = (1.0 - btnEase) * 10.0
+        setFrameIfNeeded(openButton, NSRect(x: 16, y: 12 + btnShiftY, width: 194, height: 28))
+        openButton.alphaValue = btnEase
+        setFrameIfNeeded(quitButton, NSRect(x: cardW - 16 - 78, y: 12 + btnShiftY, width: 78, height: 28))
+        quitButton.alphaValue = btnEase
+    }
+
+    private func setFrameIfNeeded(_ view: NSView, _ rect: NSRect) {
+        if view.frame != rect {
+            view.frame = rect
+        }
     }
 
     private func setExpanded(_ expand: Bool) {
@@ -627,6 +662,11 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate {
         } else {
             removeExpandedMonitors()
             stopElapsedTimer()
+            openButton.resetVisualState()
+            quitButton.resetVisualState()
+            musicPrevButton.resetVisualState()
+            musicPlayPauseButton.resetVisualState()
+            musicNextButton.resetVisualState()
         }
     }
 
@@ -853,6 +893,10 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate {
         let symbolName = musicInfo.isPlaying ? "pause.fill" : "play.fill"
         let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
         musicPlayPauseButton.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: symbolName)?.withSymbolConfiguration(cfg)
+        if let prevPlaying = lastMusicPlayingState, prevPlaying != musicInfo.isPlaying, isExpanded {
+            musicPlayPauseButton.playPop()
+        }
+        lastMusicPlayingState = musicInfo.isPlaying
         musicBar.layer?.backgroundColor = musicInfo.isPlaying
             ? NSColor(calibratedRed: 0.98, green: 0.30, blue: 0.44, alpha: 0.14).cgColor
             : NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor
