@@ -68,6 +68,9 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
 
     private let contextMenu = NSMenu()
     private let menuHeaderItem = NSMenuItem.sectionHeader(title: "NotchCat")
+    private let menuBreedItem = NSMenuItem(title: "小猫品种", action: nil, keyEquivalent: "")
+    private let breedSubmenu = NSMenu(title: "小猫品种")
+    private var breedMenuItems: [CatBreed: NSMenuItem] = [:]
     private let menuMusicHeaderItem = NSMenuItem.sectionHeader(title: "Apple Music")
     private let menuPlayPauseItem = NSMenuItem(title: "播放", action: nil, keyEquivalent: "")
     private let menuPrevItem = NSMenuItem(title: "上一首", action: nil, keyEquivalent: "")
@@ -79,6 +82,12 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private var lastAppliedState: CatSessionState?
     private var musicPhase: Double = 0
     private var musicSwayIntensity: CGFloat = 0
+
+    // Tactile GPU squash-and-stretch + joyful wiggle when clicking/petting the cat
+    private var petAnimActive = false
+    private var petAnimElapsed: TimeInterval = 0
+    private var petAnimDir: CGFloat = 1.0
+    private static let petAnimDuration: TimeInterval = 0.58
 
     // Finite-duration Apple-curve two-stage orthogonal choreography (zero asymptotic 1-px tail crawl,
     // zero mechanical corner stall, 120 Hz ProMotion while animating -> 30 Hz when settled):
@@ -370,6 +379,21 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         contextMenu.addItem(resetItem)
         contextMenu.addItem(NSMenuItem.separator())
 
+        // Cat breed switcher submenu (5 handcrafted breeds)
+        menuBreedItem.image = menuSymbol("cat.fill")
+        menuBreedItem.submenu = breedSubmenu
+        breedSubmenu.autoenablesItems = false
+        for breed in CatBreed.allCases {
+            let item = NSMenuItem(title: breed.displayName, action: #selector(selectBreed(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = breed.rawValue
+            item.image = makeBreedSwatchImage(color: breed.swatchNSColor)
+            breedSubmenu.addItem(item)
+            breedMenuItems[breed] = item
+        }
+        contextMenu.addItem(menuBreedItem)
+        contextMenu.addItem(NSMenuItem.separator())
+
         // Apple Music section
         menuMusicHeaderItem.isEnabled = false
         contextMenu.addItem(menuMusicHeaderItem)
@@ -422,6 +446,21 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         return NSImage(systemSymbolName: name, accessibilityDescription: name)?.withSymbolConfiguration(cfg)
     }
 
+    private func makeBreedSwatchImage(color: NSColor) -> NSImage {
+        let size = NSSize(width: 12, height: 12)
+        let img = NSImage(size: size)
+        img.lockFocus()
+        let rect = NSRect(x: 1, y: 1, width: 10, height: 10)
+        color.setFill()
+        NSBezierPath(ovalIn: rect).fill()
+        NSColor(calibratedWhite: 1.0, alpha: 0.35).setStroke()
+        let border = NSBezierPath(ovalIn: rect.insetBy(dx: 0.5, dy: 0.5))
+        border.lineWidth = 1.0
+        border.stroke()
+        img.unlockFocus()
+        return img
+    }
+
     private func buildVolumeSliderView() -> NSView {
         let row = NSView(frame: NSRect(x: 0, y: 0, width: 228, height: 30))
 
@@ -472,8 +511,12 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     }
 
     private func refreshMenuState() {
-        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0.01"
-        menuHeaderItem.title = "NotchCat v\(ver) · \(store.snapshot.state.label)"
+        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.1.0"
+        menuHeaderItem.title = "NotchCat v\(ver) · \(heroCat.breed.displayName) · \(store.snapshot.state.label)"
+        menuBreedItem.title = "小猫品种（\(heroCat.breed.displayName)）"
+        for (breed, item) in breedMenuItems {
+            item.state = (breed == heroCat.breed) ? .on : .off
+        }
 
         let m = music.info
         if !m.title.isEmpty {
@@ -725,12 +768,45 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         let swayAngle = CGFloat(sin(musicPhase * 5.8)) * 0.125 * musicSwayIntensity
         let beatBounce = CGFloat(abs(sin(musicPhase * 5.8))) * 1.4 * s * musicSwayIntensity
 
-        var catTransform = CATransform3DMakeTranslation(catOriginX, catOriginY + beatBounce, 0)
+        // Tactile GPU squash-and-stretch + joyful wiggle when petted (100% C0 continuous!)
+        var petSX: CGFloat = 1.0
+        var petSY: CGFloat = 1.0
+        var petLiftY: CGFloat = 0.0
+        var petWiggle: CGFloat = 0.0
+        if petAnimActive {
+            let t = petAnimElapsed
+            if t < 0.08 {
+                let e = CGFloat(sin((t / 0.08) * .pi * 0.5))
+                petSX = 1.0 + 0.14 * e
+                petSY = 1.0 - 0.13 * e
+                petLiftY = -1.5 * e * s
+                petWiggle = 0.05 * e * petAnimDir
+            } else {
+                let tr = t - 0.08
+                let decay = CGFloat(exp(-tr * 7.2))
+                let osc = CGFloat(cos(tr * 18.0))
+                petSX = 1.0 + 0.14 * decay * osc
+                petSY = 1.0 - 0.13 * decay * osc
+                let hopArc = CGFloat(sin(min(1.0, tr / 0.24) * .pi) * exp(-tr * 2.5))
+                petLiftY = (-1.5 * decay * CGFloat(cos(tr * 14.0)) + 5.5 * hopArc) * s
+                petWiggle = petAnimDir * (0.05 * decay * osc + 0.12 * CGFloat(sin(tr * 16.0) * exp(-tr * 5.2)))
+            }
+        }
+
+        let totalAngle = swayAngle + petWiggle
+
+        var catTransform = CATransform3DMakeTranslation(catOriginX, catOriginY + beatBounce + petLiftY, 0)
         catTransform = CATransform3DScale(catTransform, s, s, 1.0)
-        if abs(swayAngle) > 0.0005 {
-            // Smooth head-sway around the cat's chin/neck pivot (44, 26) in canonical 96×84 space
+        if abs(petSX - 1.0) > 0.0005 || abs(petSY - 1.0) > 0.0005 {
+            // Squash-and-stretch pivoted cleanly at paws bottom center (48, 4) in canonical 96×84 space
+            catTransform = CATransform3DTranslate(catTransform, 48.0, 4.0, 0)
+            catTransform = CATransform3DScale(catTransform, petSX, petSY, 1.0)
+            catTransform = CATransform3DTranslate(catTransform, -48.0, -4.0, 0)
+        }
+        if abs(totalAngle) > 0.0005 {
+            // Smooth tilt around chin/neck pivot (44, 26)
             catTransform = CATransform3DTranslate(catTransform, 44.0, 26.0, 0)
-            catTransform = CATransform3DRotate(catTransform, swayAngle, 0, 0, 1)
+            catTransform = CATransform3DRotate(catTransform, totalAngle, 0, 0, 1)
             catTransform = CATransform3DTranslate(catTransform, -44.0, -26.0, 0)
         }
 
@@ -741,7 +817,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             height: Self.catCanonicalHeight * s
         )
 
-        let settledEndpoint = !animActive && musicSwayIntensity < 0.005
+        let settledEndpoint = !animActive && !petAnimActive && musicSwayIntensity < 0.005
             && (s <= Self.catRestingScale + 0.001 || s >= 0.999)
 
         CATransaction.begin()
@@ -913,7 +989,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     }
 
     private func startFrameTimer() {
-        setFrameRate(high: animActive)
+        setFrameRate(high: animActive || petAnimActive)
     }
 
     private func setFrameRate(high: Bool) {
@@ -966,7 +1042,17 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
                 widthVal = widthTarget
                 dropVal = dropTarget
                 animActive = false
-                setFrameRate(high: false)
+                if !petAnimActive { setFrameRate(high: false) }
+            }
+            needsGeometryRefresh = true
+        }
+
+        if petAnimActive {
+            petAnimElapsed += dt
+            if petAnimElapsed >= Self.petAnimDuration {
+                petAnimActive = false
+                petAnimElapsed = 0
+                if !animActive { setFrameRate(high: false) }
             }
             needsGeometryRefresh = true
         }
@@ -1231,6 +1317,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             return
         }
         if currentCatVisualRect.insetBy(dx: -4, dy: -4).contains(pt) {
+            triggerPetBounce()
             heroCat.triggerPetReaction()
             sounds.play(.love)
             return
@@ -1242,6 +1329,26 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             if ptInBar.x < musicPrevButton.frame.minX {
                 openAppleMusic()
             }
+        }
+    }
+
+    private func triggerPetBounce() {
+        petAnimDir = -petAnimDir
+        petAnimElapsed = 0
+        petAnimActive = true
+        setFrameRate(high: true)
+    }
+
+    @objc private func selectBreed(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let breed = CatBreed(rawValue: raw) else { return }
+        CatBreed.saved = breed
+        heroCat.breed = breed
+        refreshMenuState()
+        triggerPetBounce()
+        heroCat.triggerBreedGreeting()
+        if !screenAsleep {
+            sounds.play(.open, ignoreCooldown: true)
         }
     }
 
