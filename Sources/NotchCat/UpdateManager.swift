@@ -1419,3 +1419,304 @@ private final class UpdateSessionDelegate: NSObject, URLSessionDataDelegate {
         }
     }
 }
+
+// MARK: - Detached Update Applier (`NotchCat --apply-update`)
+
+enum UpdateApplier {
+    struct Config {
+        let oldPid: pid_t
+        let targetURL: URL
+        let stagedURL: URL
+        let runningURL: URL
+        let stagingDir: URL
+        let pendingURL: URL
+        let rollbackURL: URL
+        let targetVersion: String
+        var readyTimeoutSeconds: TimeInterval = 8.0
+        var confirmDelaySeconds: TimeInterval = 0.4
+        var oldExitTimeoutSeconds: TimeInterval = 10.0
+        var launcher: ((URL) -> Int32)? = nil
+    }
+
+    static func run(arguments: [String]) -> Never {
+        _ = setsid()
+        closeInheritedFileDescriptors()
+
+        guard let config = parseConfig(arguments: arguments) else {
+            exit(2)
+        }
+        let ok = execute(config: config)
+        exit(ok ? 0 : 1)
+    }
+
+    private static func closeInheritedFileDescriptors() {
+        var rlim = rlimit()
+        let maxFd: Int32
+        if getrlimit(RLIMIT_NOFILE, &rlim) == 0 && rlim.rlim_cur > 3 && rlim.rlim_cur < 65_536 {
+            maxFd = Int32(rlim.rlim_cur)
+        } else {
+            maxFd = 1024
+        }
+        for fd in 3..<maxFd {
+            _ = close(fd)
+        }
+    }
+
+    private static func parseConfig(arguments: [String]) -> Config? {
+        var dict: [String: String] = [:]
+        var i = 0
+        while i + 1 < arguments.count {
+            let key = arguments[i]
+            let val = arguments[i + 1]
+            if key.hasPrefix("--") {
+                dict[key] = val
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        guard let pidStr = dict["--old-pid"], let oldPid = Int32(pidStr),
+              let target = dict["--target"],
+              let staged = dict["--staged"],
+              let running = dict["--running"],
+              let staging = dict["--staging"],
+              let pending = dict["--pending"],
+              let rollback = dict["--rollback"],
+              let version = dict["--version"] else {
+            return nil
+        }
+        return Config(
+            oldPid: oldPid,
+            targetURL: URL(fileURLWithPath: target, isDirectory: true),
+            stagedURL: URL(fileURLWithPath: staged, isDirectory: true),
+            runningURL: URL(fileURLWithPath: running, isDirectory: true),
+            stagingDir: URL(fileURLWithPath: staging, isDirectory: true),
+            pendingURL: URL(fileURLWithPath: pending, isDirectory: false),
+            rollbackURL: URL(fileURLWithPath: rollback, isDirectory: false),
+            targetVersion: version
+        )
+    }
+
+    static func execute(config: Config) -> Bool {
+        let fm = FileManager.default
+
+        // 1. Wait for old instance to exit and release notchcat.lock
+        if config.oldPid > 0 {
+            if !waitForProcessExit(pid: config.oldPid, timeout: config.oldExitTimeoutSeconds) {
+                try? fm.removeItem(at: config.stagedURL)
+                try? fm.removeItem(at: config.pendingURL)
+                try? fm.removeItem(at: config.stagingDir)
+                return false
+            }
+        }
+
+        // Load handshake metadata before swap
+        guard let pendingData = try? Data(contentsOf: config.pendingURL),
+              let pending = try? JSONDecoder().decode(PendingUpdateHandshake.self, from: pendingData) else {
+            try? fm.removeItem(at: config.stagedURL)
+            try? fm.removeItem(at: config.pendingURL)
+            try? fm.removeItem(at: config.stagingDir)
+            return false
+        }
+
+        // 2. Single-step APFS atomic swap (or first-install rename if target does not exist)
+        let hadBackup = fm.fileExists(atPath: config.targetURL.path)
+        var usedSwap = false
+        var backupURL = config.stagedURL
+
+        if hadBackup {
+            if renamex_np(config.stagedURL.path, config.targetURL.path, UInt32(RENAME_SWAP)) == 0 {
+                usedSwap = true
+                backupURL = config.stagedURL
+            } else if errno == ENOTSUP {
+                let fallbackBackup = config.targetURL.deletingLastPathComponent()
+                    .appendingPathComponent(".NotchCat.app.backup.\(UUID().uuidString)", isDirectory: true)
+                guard rename(config.targetURL.path, fallbackBackup.path) == 0 else {
+                    try? fm.removeItem(at: config.stagedURL)
+                    try? fm.removeItem(at: config.pendingURL)
+                    try? fm.removeItem(at: config.stagingDir)
+                    return false
+                }
+                if rename(config.stagedURL.path, config.targetURL.path) != 0 {
+                    _ = rename(fallbackBackup.path, config.targetURL.path)
+                    writeRollbackNotice(to: config.rollbackURL, version: config.targetVersion, reason: "swap_failed")
+                    _ = launchBundle(config.targetURL, using: config.launcher)
+                    try? fm.removeItem(at: config.stagedURL)
+                    try? fm.removeItem(at: config.pendingURL)
+                    try? fm.removeItem(at: config.stagingDir)
+                    return false
+                }
+                backupURL = fallbackBackup
+            } else {
+                writeRollbackNotice(to: config.rollbackURL, version: config.targetVersion, reason: "swap_failed")
+                _ = launchBundle(config.targetURL, using: config.launcher)
+                try? fm.removeItem(at: config.stagedURL)
+                try? fm.removeItem(at: config.pendingURL)
+                try? fm.removeItem(at: config.stagingDir)
+                return false
+            }
+        } else {
+            if rename(config.stagedURL.path, config.targetURL.path) != 0 {
+                writeRollbackNotice(to: config.rollbackURL, version: config.targetVersion, reason: "install_failed")
+                if fm.fileExists(atPath: config.runningURL.path) {
+                    _ = launchBundle(config.runningURL, using: config.launcher)
+                }
+                try? fm.removeItem(at: config.stagedURL)
+                try? fm.removeItem(at: config.pendingURL)
+                try? fm.removeItem(at: config.stagingDir)
+                return false
+            }
+        }
+
+        // 3. Launch updated bundle in background (-g -n) and poll ready.json read-only
+        let launchCode = launchBundle(config.targetURL, using: config.launcher)
+        let readyURL = URL(fileURLWithPath: pending.readyPath)
+        var verifiedNewPid: pid_t? = nil
+
+        if launchCode == 0 {
+            let deadline = Date().addingTimeInterval(config.readyTimeoutSeconds)
+            while Date() < deadline {
+                if let data = try? Data(contentsOf: readyURL),
+                   let ready = try? JSONDecoder().decode(ReadyUpdateHandshake.self, from: data),
+                   ready.nonce == pending.nonce,
+                   UpdateVersion.isEqual(ready.version, config.targetVersion),
+                   ready.pid > 0 {
+                    // Wait brief confirm window and verify exact PID is still alive (not instant crash)
+                    usleep(useconds_t(max(10_000, config.confirmDelaySeconds * 1_000_000)))
+                    if kill(ready.pid, 0) == 0 {
+                        verifiedNewPid = ready.pid
+                        break
+                    } else {
+                        break
+                    }
+                }
+                usleep(100_000) // 100 ms poll
+            }
+        }
+
+        if verifiedNewPid != nil {
+            // Success: delete old backup and staging artifacts
+            if hadBackup {
+                try? fm.removeItem(at: backupURL)
+            }
+            try? fm.removeItem(at: config.pendingURL)
+            try? fm.removeItem(at: config.stagingDir)
+            return true
+        }
+
+        // 4. Failure rollback: terminate any lingering new process by exact executable path
+        let targetExecPath = config.targetURL.appendingPathComponent("Contents/MacOS/NotchCat").resolvingSymlinksInPath().path
+        terminateProcessesMatchingExecutablePath(targetExecPath)
+
+        writeRollbackNotice(to: config.rollbackURL, version: config.targetVersion, reason: "launch_timeout")
+
+        if hadBackup {
+            if usedSwap {
+                if renamex_np(backupURL.path, config.targetURL.path, UInt32(RENAME_SWAP)) == 0 {
+                    try? fm.removeItem(at: backupURL)
+                }
+            } else {
+                try? fm.removeItem(at: config.targetURL)
+                _ = rename(backupURL.path, config.targetURL.path)
+            }
+            _ = launchBundle(config.targetURL, using: config.launcher)
+        } else {
+            try? fm.removeItem(at: config.targetURL)
+            if config.runningURL.path != config.targetURL.path,
+               fm.fileExists(atPath: config.runningURL.path) {
+                _ = launchBundle(config.runningURL, using: config.launcher)
+            }
+        }
+
+        try? fm.removeItem(at: config.pendingURL)
+        try? fm.removeItem(at: config.stagingDir)
+        return false
+    }
+
+    private static func waitForProcessExit(pid: pid_t, timeout: TimeInterval) -> Bool {
+        let start = Date()
+        var sentSigterm = false
+        while true {
+            if kill(pid, 0) != 0 && errno == ESRCH {
+                return true
+            }
+            let elapsed = Date().timeIntervalSince(start)
+            if elapsed >= timeout {
+                return false
+            }
+            if elapsed >= 5.0 && !sentSigterm {
+                sentSigterm = true
+                _ = kill(pid, SIGTERM)
+            }
+            usleep(50_000) // 50 ms
+        }
+    }
+
+    private static func launchBundle(_ url: URL, using launcher: ((URL) -> Int32)?) -> Int32 {
+        if let launcher {
+            return launcher(url)
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-g", "-n", url.path]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus
+        } catch {
+            return -1
+        }
+    }
+
+    private static func writeRollbackNotice(to url: URL, version: String, reason: String) {
+        let notice = RollbackNotice(targetVersion: version, reason: reason)
+        guard let data = try? JSONEncoder().encode(notice) else { return }
+        let parent = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? data.write(to: url, options: .atomic)
+        _ = chmod(url.path, 0o600)
+    }
+
+    private static func terminateProcessesMatchingExecutablePath(_ execPath: String) {
+        let expectedResolved = URL(fileURLWithPath: execPath).resolvingSymlinksInPath().path
+        let count = proc_listallpids(nil, 0)
+        guard count > 0 else { return }
+        var pids = [pid_t](repeating: 0, count: Int(count) + 64)
+        let bytes = Int32(pids.count * MemoryLayout<pid_t>.stride)
+        let actualCount = proc_listallpids(&pids, bytes)
+        guard actualCount > 0 else { return }
+
+        let selfPid = getpid()
+        var matched: [pid_t] = []
+        let bufSize = Int(MAXPATHLEN) * 4
+        var pathBuf = [CChar](repeating: 0, count: bufSize)
+
+        for i in 0..<Int(actualCount) {
+            let pid = pids[i]
+            guard pid > 0, pid != selfPid else { continue }
+            let len = proc_pidpath(pid, &pathBuf, UInt32(bufSize))
+            guard len > 0 else { continue }
+            let path = String(cString: pathBuf)
+            let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+            if path == execPath || resolved == expectedResolved {
+                matched.append(pid)
+                _ = kill(pid, SIGTERM)
+            }
+        }
+
+        guard !matched.isEmpty else { return }
+        let deadline = Date().addingTimeInterval(1.5)
+        while Date() < deadline {
+            if matched.allSatisfy({ kill($0, 0) != 0 && errno == ESRCH }) {
+                return
+            }
+            usleep(50_000)
+        }
+        for pid in matched where kill(pid, 0) == 0 {
+            _ = kill(pid, SIGKILL)
+        }
+        usleep(100_000)
+    }
+}

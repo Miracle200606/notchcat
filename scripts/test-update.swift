@@ -464,6 +464,181 @@ runTest("testInstallTargetAndOrphanSweep") {
     expect(fm.fileExists(atPath: freshDir.path), "prepareForTermination preserves staging when .installing")
 }
 
+// MARK: - Task 2 Unit Tests (UpdateApplier & SocketServer O_CLOEXEC)
+
+runTest("testApplierSwapSuccess") {
+    let fm = FileManager.default
+    let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("nc-apply-ok-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: root) }
+    let targetApp = root.appendingPathComponent("NotchCat.app", isDirectory: true)
+    let stagedApp = root.appendingPathComponent(".NotchCat.app.new.test", isDirectory: true)
+    let stagingDir = root.appendingPathComponent("staging", isDirectory: true)
+    try fm.createDirectory(at: targetApp.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: stagedApp.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+    try Data("old-v1".utf8).write(to: targetApp.appendingPathComponent("Contents/marker.txt"))
+    try Data("new-v2".utf8).write(to: stagedApp.appendingPathComponent("Contents/marker.txt"))
+
+    let readyURL = stagingDir.appendingPathComponent("ready.json")
+    let pendingURL = stagingDir.appendingPathComponent("pending.json")
+    let rollbackURL = root.appendingPathComponent("update-rollback.json")
+    let nonce = "test-nonce-1234"
+    try JSONEncoder().encode(PendingUpdateHandshake(nonce: nonce, expectedVersion: "v1.3.0", readyPath: readyURL.path)).write(to: pendingURL)
+
+    let cfg = UpdateApplier.Config(
+        oldPid: 0,
+        targetURL: targetApp,
+        stagedURL: stagedApp,
+        runningURL: targetApp,
+        stagingDir: stagingDir,
+        pendingURL: pendingURL,
+        rollbackURL: rollbackURL,
+        targetVersion: "v1.3.0",
+        readyTimeoutSeconds: 2.0,
+        confirmDelaySeconds: 0.05,
+        oldExitTimeoutSeconds: 1.0,
+        launcher: { _ in
+            let ready = ReadyUpdateHandshake(pid: getpid(), version: "1.3.0", nonce: nonce)
+            if let d = try? JSONEncoder().encode(ready) {
+                try? d.write(to: readyURL, options: .atomic)
+            }
+            return 0
+        }
+    )
+    let ok = UpdateApplier.execute(config: cfg)
+    expect(ok, "UpdateApplier swap succeeds")
+    let marker = try String(contentsOf: targetApp.appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
+    expect(marker == "new-v2", "targetApp now holds new version")
+    expect(!fm.fileExists(atPath: stagedApp.path), "backup/staged dir removed after success")
+    expect(!fm.fileExists(atPath: stagingDir.path), "staging dir removed after success")
+    expect(!fm.fileExists(atPath: rollbackURL.path), "no rollback file on success")
+}
+
+runTest("testApplierSwapTimeoutRollback") {
+    let fm = FileManager.default
+    let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("nc-apply-rb-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: root) }
+    let targetApp = root.appendingPathComponent("NotchCat.app", isDirectory: true)
+    let stagedApp = root.appendingPathComponent(".NotchCat.app.new.test", isDirectory: true)
+    let stagingDir = root.appendingPathComponent("staging", isDirectory: true)
+    try fm.createDirectory(at: targetApp.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: stagedApp.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+    try Data("old-v1".utf8).write(to: targetApp.appendingPathComponent("Contents/marker.txt"))
+    try Data("bad-v2".utf8).write(to: stagedApp.appendingPathComponent("Contents/marker.txt"))
+
+    // Copy /bin/sleep as fake hanging NotchCat binary inside stagedApp so proc_pidpath matches exact path!
+    let fakeExec = stagedApp.appendingPathComponent("Contents/MacOS/NotchCat")
+    try fm.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: fakeExec)
+
+    let readyURL = stagingDir.appendingPathComponent("ready.json")
+    let pendingURL = stagingDir.appendingPathComponent("pending.json")
+    let rollbackURL = root.appendingPathComponent("update-rollback.json")
+    try JSONEncoder().encode(PendingUpdateHandshake(nonce: "n2", expectedVersion: "v1.3.0", readyPath: readyURL.path)).write(to: pendingURL)
+
+    var launchedCount = 0
+    var hangingProc: Process?
+    let cfg = UpdateApplier.Config(
+        oldPid: 0,
+        targetURL: targetApp,
+        stagedURL: stagedApp,
+        runningURL: targetApp,
+        stagingDir: stagingDir,
+        pendingURL: pendingURL,
+        rollbackURL: rollbackURL,
+        targetVersion: "v1.3.0",
+        readyTimeoutSeconds: 0.4,
+        confirmDelaySeconds: 0.05,
+        oldExitTimeoutSeconds: 1.0,
+        launcher: { url in
+            launchedCount += 1
+            if launchedCount == 1 {
+                // Launch the fake hanging binary (does not write ready.json, stays alive)
+                let p = Process()
+                p.executableURL = url.appendingPathComponent("Contents/MacOS/NotchCat")
+                p.arguments = ["30"]
+                try? p.run()
+                hangingProc = p
+            }
+            return 0
+        }
+    )
+    let ok = UpdateApplier.execute(config: cfg)
+    expect(!ok, "timeout triggers rollback")
+    if let p = hangingProc {
+        p.waitUntilExit()
+        expect(!p.isRunning, "lingering hanging process terminated before rollback")
+    }
+    expect(launchedCount == 2, "old version relaunched after rollback (count=\(launchedCount))")
+    let marker = try String(contentsOf: targetApp.appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
+    expect(marker == "old-v1", "targetApp atomically restored to old version")
+    expect(fm.fileExists(atPath: rollbackURL.path), "rollback notice written")
+    if let data = try? Data(contentsOf: rollbackURL),
+       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        expect(Set(json.keys) == Set(["targetVersion", "reason"]), "rollback notice contains ONLY targetVersion and reason")
+        expect((json["targetVersion"] as? String) == "v1.3.0", "rollback targetVersion matches")
+    } else {
+        expect(false, "rollback notice must be valid JSON")
+    }
+    expect(!fm.fileExists(atPath: stagedApp.path), "broken bundle removed after rollback")
+    expect(!fm.fileExists(atPath: stagingDir.path), "staging dir removed after rollback")
+}
+
+runTest("testApplierFirstInstallNoBackupRollback") {
+    let fm = FileManager.default
+    let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("nc-apply-first-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: root) }
+    // targetApp does NOT exist initially (App Translocation first install into /Applications)
+    let targetApp = root.appendingPathComponent("NotchCat.app", isDirectory: true)
+    let runningApp = root.appendingPathComponent("Translocated/NotchCat.app", isDirectory: true)
+    let stagedApp = root.appendingPathComponent(".NotchCat.app.new.first", isDirectory: true)
+    let stagingDir = root.appendingPathComponent("staging", isDirectory: true)
+    try fm.createDirectory(at: runningApp.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: stagedApp.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+    let readyURL = stagingDir.appendingPathComponent("ready.json")
+    let pendingURL = stagingDir.appendingPathComponent("pending.json")
+    let rollbackURL = root.appendingPathComponent("update-rollback.json")
+    try JSONEncoder().encode(PendingUpdateHandshake(nonce: "n3", expectedVersion: "v1.3.0", readyPath: readyURL.path)).write(to: pendingURL)
+
+    var relaunchedURL: URL?
+    let cfg = UpdateApplier.Config(
+        oldPid: 0,
+        targetURL: targetApp,
+        stagedURL: stagedApp,
+        runningURL: runningApp,
+        stagingDir: stagingDir,
+        pendingURL: pendingURL,
+        rollbackURL: rollbackURL,
+        targetVersion: "v1.3.0",
+        readyTimeoutSeconds: 0.3,
+        confirmDelaySeconds: 0.05,
+        oldExitTimeoutSeconds: 1.0,
+        launcher: { url in
+            relaunchedURL = url
+            return 0
+        }
+    )
+    let ok = UpdateApplier.execute(config: cfg)
+    expect(!ok, "first-install failure returns false")
+    expect(!fm.fileExists(atPath: targetApp.path), "broken first-install targetApp cleaned up")
+    expect(relaunchedURL == runningApp, "relaunch falls back to original runningURL when no backup existed")
+    expect(fm.fileExists(atPath: rollbackURL.path), "rollback notice written on first-install failure")
+}
+
+runTest("testSocketServerCloexecFlags") {
+    let fm = FileManager.default
+    let tmpDir = URL(fileURLWithPath: "/tmp/nc-s-\(UUID().uuidString.prefix(8))")
+    defer { try? fm.removeItem(at: tmpDir) }
+    let server = SocketServer(baseDir: tmpDir.path) { _ in }
+    expect(server.start(), "SocketServer starts in isolated dir")
+    defer { server.stop() }
+    let fds = server.debugFileDescriptors
+    expect(fds.lockFd >= 0 && (fcntl(fds.lockFd, F_GETFD) & FD_CLOEXEC) != 0, "lockFd has FD_CLOEXEC")
+    expect(fds.listenFd >= 0 && (fcntl(fds.listenFd, F_GETFD) & FD_CLOEXEC) != 0, "listenFd has FD_CLOEXEC")
+}
+
 print("Total assertions: \(totalTests), Failed: \(failedTests)")
 exit(failedTests == 0 ? 0 : 1)
     }

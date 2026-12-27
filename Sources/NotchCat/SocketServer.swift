@@ -8,6 +8,7 @@ final class SocketServer {
     private static let backlog: Int32 = 16
 
     private let onMessage: (Data) -> Void
+    private let baseDirOverride: String?
     private let queue = DispatchQueue(label: "local.miracle200606.NotchCat.socket", qos: .utility)
 
     private var lockFd: Int32 = -1
@@ -18,12 +19,19 @@ final class SocketServer {
     private var activeConnections: Int = 0
     private var stopped = false
 
-    init(onMessage: @escaping (Data) -> Void) {
+    #if NOTCHCAT_UNIT_TEST
+    var debugFileDescriptors: (lockFd: Int32, listenFd: Int32) {
+        (lockFd, listenFd)
+    }
+    #endif
+
+    init(baseDir: String? = nil, onMessage: @escaping (Data) -> Void) {
+        self.baseDirOverride = baseDir
         self.onMessage = onMessage
     }
 
     func start() -> Bool {
-        let dir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/NotchCat")
+        let dir = baseDirOverride ?? (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/NotchCat")
         let fm = FileManager.default
         do {
             try fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -33,7 +41,7 @@ final class SocketServer {
         }
 
         let lockPath = (dir as NSString).appendingPathComponent("notchcat.lock")
-        let lfd = open(lockPath, O_CREAT | O_RDWR, 0o600)
+        let lfd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard lfd >= 0 else { return false }
         if flock(lfd, LOCK_EX | LOCK_NB) != 0 {
             close(lfd)
@@ -58,6 +66,7 @@ final class SocketServer {
             cleanupLock()
             return false
         }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
 
         let flags = fcntl(fd, F_GETFL, 0)
         if flags >= 0 {
@@ -146,6 +155,7 @@ final class SocketServer {
                 if errno == EINTR { continue }
                 break
             }
+            _ = fcntl(clientFd, F_SETFD, FD_CLOEXEC)
             var one: Int32 = 1
             setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 
