@@ -11,3 +11,6 @@ build/
 
 # Internal design scratch & review notes
 docs/designs/
+
+# Local release signing private keys (never commit)
+*.key
