@@ -639,6 +639,81 @@ runTest("testSocketServerCloexecFlags") {
     expect(fds.listenFd >= 0 && (fcntl(fds.listenFd, F_GETFD) & FD_CLOEXEC) != 0, "listenFd has FD_CLOEXEC")
 }
 
+// MARK: - Final Review Fix Tests (RED -> GREEN)
+
+runTest("testFinalReviewImportantFixes") {
+    let fm = FileManager.default
+    let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("nc-fix-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: root) }
+
+    // Fix #4: trailing whitespace / newline in tag & combining unicode char in sha256 rejected
+    expect(!UpdateManager.isValidReleaseTag("v1.2.0 "), "trailing space tag rejected")
+    expect(!UpdateManager.isValidReleaseTag("v1.2.0\n"), "trailing newline tag rejected")
+    expect(UpdateVersion.parse("1.2.0 ") == nil, "UpdateVersion rejects trailing space")
+
+    let k1 = Curve25519.Signing.PrivateKey()
+    let pub1 = k1.publicKey.rawRepresentation.base64EncodedString()
+    let combiningSha = String(repeating: "a", count: 63) + "a\u{0301}"
+    let (_, badCombining) = try makeSignedManifest(tag: "v1.2.0", payload: Data("x".utf8), privateKey: k1, sha256Override: combiningSha)
+    if case .failure(.invalidHash) = UpdateManager.verifyManifest(badCombining, publicKeyBase64List: [pub1]) {
+        expect(true, "combining unicode char in sha256 rejected")
+    } else {
+        expect(false, "combining unicode char in sha256 must fail with .invalidHash")
+    }
+
+    // Fix #3: dangling symlink escape AND symlink to parent extractDir rejected
+    func makeBundle(name: String, symlinkDest: String) throws -> URL {
+        let dir = root.appendingPathComponent(name)
+        let app = dir.appendingPathComponent("NotchCat.app")
+        let macos = app.appendingPathComponent("Contents/MacOS")
+        let res = app.appendingPathComponent("Contents/Resources")
+        try fm.createDirectory(at: macos, withIntermediateDirectories: true)
+        try fm.createDirectory(at: res, withIntermediateDirectories: true)
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "local.miracle200606.NotchCat",
+            "CFBundleExecutable": "NotchCat",
+            "CFBundleShortVersionString": "1.2.0",
+            "CFBundleVersion": "1200",
+            "LSMinimumSystemVersion": "15.0"
+        ]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        for bin in ["NotchCat", "notchcat-hook"] {
+            let p = macos.appendingPathComponent(bin)
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: p)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: p.path)
+        }
+        try fm.createSymbolicLink(atPath: res.appendingPathComponent("badlink").path, withDestinationPath: symlinkDest)
+        return dir
+    }
+
+    let danglingDir = try makeBundle(name: "dangling", symlinkDest: "/tmp/definitely-nonexistent-notchcat-escape-target")
+    expect(UpdateManager.validateExtractedBundle(extractDir: danglingDir, expectedTag: "v1.2.0", verifyCodesign: false) != nil, "dangling external symlink rejected")
+
+    let parentEscapeDir = try makeBundle(name: "parent-escape", symlinkDest: "../../..")
+    expect(UpdateManager.validateExtractedBundle(extractDir: parentEscapeDir, expectedTag: "v1.2.0", verifyCodesign: false) != nil, "symlink pointing to extractDir outside NotchCat.app rejected")
+
+    // Fix #2: orphan pending.json > 1h IS swept, recent pending.json preserved; stale swap dirs swept
+    let stagingBase = root.appendingPathComponent("staging")
+    try fm.createDirectory(at: stagingBase, withIntermediateDirectories: true)
+    let pendingFile = stagingBase.appendingPathComponent("pending.json")
+    try Data("{}".utf8).write(to: pendingFile)
+    try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-7200)], ofItemAtPath: pendingFile.path)
+    UpdateManager.sweepOrphanStaging(in: stagingBase, now: Date(), maxAge: 3600)
+    expect(!fm.fileExists(atPath: pendingFile.path), "stale orphan pending.json (> 1h) swept")
+
+    let swapParent = root.appendingPathComponent("apps")
+    try fm.createDirectory(at: swapParent, withIntermediateDirectories: true)
+    let oldSwap = swapParent.appendingPathComponent(".NotchCat.app.new.old")
+    let freshSwap = swapParent.appendingPathComponent(".NotchCat.app.new.fresh")
+    try fm.createDirectory(at: oldSwap, withIntermediateDirectories: true)
+    try fm.createDirectory(at: freshSwap, withIntermediateDirectories: true)
+    try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-7200)], ofItemAtPath: oldSwap.path)
+    UpdateManager.sweepStaleSwapDirectories(in: swapParent, now: Date(), maxAge: 3600)
+    expect(!fm.fileExists(atPath: oldSwap.path), "stale .NotchCat.app.new.* (> 1h) swept")
+    expect(fm.fileExists(atPath: freshSwap.path), "recent .NotchCat.app.new.* preserved")
+}
+
 print("Total assertions: \(totalTests), Failed: \(failedTests)")
 exit(failedTests == 0 ? 0 : 1)
     }

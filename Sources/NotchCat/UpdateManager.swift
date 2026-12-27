@@ -63,7 +63,7 @@ enum UpdateVersion {
     /// Parses strict 3-part SemVer (optional leading `v`/`V`, optional `+build`).
     /// Rejects prerelease suffixes (`-...`), missing/extra segments, or non-numeric parts.
     static func parse(_ raw: String) -> [Int]? {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var s = raw
         guard !s.isEmpty else { return nil }
         if s.first == "v" || s.first == "V" {
             s.removeFirst()
@@ -77,7 +77,9 @@ enum UpdateVersion {
         var nums: [Int] = []
         nums.reserveCapacity(3)
         for part in parts {
-            guard !part.isEmpty, part.allSatisfy({ $0 >= "0" && $0 <= "9" }), let n = Int(part) else {
+            guard !part.isEmpty,
+                  part.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                  let n = Int(part) else {
                 return nil
             }
             nums.append(n)
@@ -281,14 +283,14 @@ final class UpdateManager {
         return URL(string: "https://github.com/\(repoOwner)/\(repoName)/releases/latest/download/update-v1.json")!
     }
 
-    static func archiveDownloadURL(for manifest: ReleaseManifest) -> URL {
+    static func archiveDownloadURL(for manifest: ReleaseManifest) -> URL? {
         #if NOTCHCAT_UPDATE_TEST_HOOKS
         if let base = ProcessInfo.processInfo.environment["NOTCHCAT_TEST_DOWNLOAD_BASE_URL"],
            let baseURL = URL(string: base) {
             return baseURL.appendingPathComponent(manifest.asset)
         }
         #endif
-        return URL(string: "https://github.com/\(repoOwner)/\(repoName)/releases/download/\(manifest.tag)/\(manifest.asset)")!
+        return URL(string: "https://github.com/\(repoOwner)/\(repoName)/releases/download/\(manifest.tag)/\(manifest.asset)")
     }
 
     static func releasePageURL(for manifest: ReleaseManifest?) -> URL {
@@ -658,8 +660,8 @@ final class UpdateManager {
             return
         }
 
-        let downloadURL = Self.archiveDownloadURL(for: manifest)
-        guard Self.isAllowedRemoteURL(downloadURL) else {
+        guard let downloadURL = Self.archiveDownloadURL(for: manifest),
+              Self.isAllowedRemoteURL(downloadURL) else {
             state = .failed(message: "安装包下载地址不受信任", manifest: manifest)
             return
         }
@@ -843,6 +845,7 @@ final class UpdateManager {
             DispatchQueue.main.async {
                 guard self.operationID == opID else {
                     try? FileManager.default.removeItem(at: stagedLocal)
+                    try? FileManager.default.removeItem(at: pendingURL)
                     return
                 }
                 self.activeStagedLocalURL = stagedLocal
@@ -913,11 +916,19 @@ final class UpdateManager {
     }
 
     private func runSubprocess(opID: UInt64, executable: String, arguments: [String]) -> Int32 {
+        guard isCurrentOperation(opID) else { return -1 }
+
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
+
+        do {
+            try proc.run()
+        } catch {
+            return -1
+        }
 
         var stillValid = false
         DispatchQueue.main.sync {
@@ -926,7 +937,11 @@ final class UpdateManager {
                 stillValid = true
             }
         }
-        guard stillValid else { return -1 }
+        if !stillValid {
+            if proc.isRunning { proc.terminate() }
+            proc.waitUntilExit()
+            return -1
+        }
 
         defer {
             DispatchQueue.main.sync {
@@ -935,13 +950,8 @@ final class UpdateManager {
                 }
             }
         }
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-            return proc.terminationStatus
-        } catch {
-            return -1
-        }
+        proc.waitUntilExit()
+        return proc.terminationStatus
     }
 
     private func moveOrCopyBundle(opID: UInt64, from src: URL, to dst: URL) -> Bool {
@@ -982,7 +992,10 @@ final class UpdateManager {
     // MARK: - Static Pure Validation & Utility Functions
 
     static func isValidReleaseTag(_ tag: String) -> Bool {
-        guard tag.hasPrefix("v"), !tag.contains("-"), !tag.contains("+") else { return false }
+        guard tag.hasPrefix("v"),
+              tag.utf8.allSatisfy({ $0 == 0x76 || $0 == 0x2E || ($0 >= 0x30 && $0 <= 0x39) }) else {
+            return false
+        }
         return UpdateVersion.parse(tag) != nil
     }
 
@@ -1022,8 +1035,8 @@ final class UpdateManager {
         guard manifest.asset == "NotchCat-\(manifest.tag)-arm64.zip" else {
             return .failure(.invalidAsset)
         }
-        guard manifest.sha256.count == 64,
-              manifest.sha256.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) else {
+        guard manifest.sha256.utf8.count == 64,
+              manifest.sha256.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }) else {
             return .failure(.invalidHash)
         }
         guard manifest.size > 0 && manifest.size <= maxArchiveBytes else {
@@ -1117,7 +1130,6 @@ final class UpdateManager {
     ) -> String? {
         let fm = FileManager.default
         let resolvedExtract = extractDir.resolvingSymlinksInPath()
-        let allowedPrefix = resolvedExtract.path.hasSuffix("/") ? resolvedExtract.path : resolvedExtract.path + "/"
         let appURL = resolvedExtract.appendingPathComponent("NotchCat.app", isDirectory: true)
 
         var st = stat()
@@ -1125,7 +1137,10 @@ final class UpdateManager {
             return "更新包缺少有效的 NotchCat.app"
         }
 
-        // Verify no symlinks escape extractDir.
+        let resolvedApp = appURL.resolvingSymlinksInPath()
+        let allowedAppPrefix = resolvedApp.path.hasSuffix("/") ? resolvedApp.path : resolvedApp.path + "/"
+
+        // Verify no symlinks (including dangling or relative `..` links) escape NotchCat.app.
         if let enumerator = fm.enumerator(
             at: appURL,
             includingPropertiesForKeys: [.isSymbolicLinkKey],
@@ -1137,8 +1152,17 @@ final class UpdateManager {
                     return "更新包文件结构异常"
                 }
                 if (itemStat.st_mode & S_IFMT) == S_IFLNK {
-                    let resolvedTarget = itemURL.resolvingSymlinksInPath().path
-                    if !resolvedTarget.hasPrefix(allowedPrefix) && resolvedTarget != resolvedExtract.path {
+                    guard let rawDest = try? fm.destinationOfSymbolicLink(atPath: itemURL.path) else {
+                        return "更新包符号链接无法读取"
+                    }
+                    let expandedDest = URL(
+                        fileURLWithPath: rawDest,
+                        relativeTo: itemURL.deletingLastPathComponent()
+                    ).standardizedFileURL.path
+                    let resolvedDest = itemURL.resolvingSymlinksInPath().path
+                    let expandedInside = expandedDest.hasPrefix(allowedAppPrefix) || expandedDest == resolvedApp.path
+                    let resolvedInside = resolvedDest.hasPrefix(allowedAppPrefix) || resolvedDest == resolvedApp.path
+                    if !expandedInside || !resolvedInside {
                         return "更新包包含非法符号链接"
                     }
                 }
@@ -1212,7 +1236,6 @@ final class UpdateManager {
             options: []
         ) else { return }
         for item in items {
-            if item.lastPathComponent == "pending.json" { continue }
             guard let mtime = (try? item.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else {
                 continue
             }
@@ -1291,13 +1314,24 @@ final class UpdateManager {
     }
 
     private func cleanupActiveStaging() {
-        if let dir = activeStagingDir {
-            try? FileManager.default.removeItem(at: dir)
-            activeStagingDir = nil
+        let dirToDelete = activeStagingDir
+        let stagedToDelete = activeStagedLocalURL
+        activeStagingDir = nil
+        activeStagedLocalURL = nil
+        let pendingToDelete = Self.pendingHandshakePath
+        let removeNow = {
+            if let dir = dirToDelete {
+                try? FileManager.default.removeItem(at: dir)
+            }
+            if let staged = stagedToDelete {
+                try? FileManager.default.removeItem(at: staged)
+            }
+            try? FileManager.default.removeItem(at: pendingToDelete)
         }
-        if let staged = activeStagedLocalURL {
-            try? FileManager.default.removeItem(at: staged)
-            activeStagedLocalURL = nil
+        removeNow()
+        // Schedule a follow-up sweep on workQueue after any terminating subprocess finishes.
+        if dirToDelete != nil || stagedToDelete != nil {
+            workQueue.async { removeNow() }
         }
     }
 }

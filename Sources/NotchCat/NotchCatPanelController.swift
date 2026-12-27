@@ -1699,9 +1699,10 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
                 presentUpdateFeedback(autoCloseAfter: nil)
             }
         case .manualRequired:
-            if case .checking(manual: true) = previousState {
-                presentUpdateFeedback(autoCloseAfter: nil)
+            if case .checking(manual: false) = previousState {
+                break
             }
+            presentUpdateFeedback(autoCloseAfter: nil)
         case .failed:
             presentUpdateFeedback(autoCloseAfter: nil)
         default:
@@ -1712,6 +1713,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private func presentUpdateFeedback(autoCloseAfter: TimeInterval?) {
         guard !screenAsleep else { return }
         hoverCloseWork?.cancel(); hoverCloseWork = nil
+        autoCloseWork?.cancel(); autoCloseWork = nil
         updateAutoCloseWork?.cancel(); updateAutoCloseWork = nil
         pointerInside = false
         if !isExpanded {
@@ -1752,6 +1754,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         switch updateManager.state {
         case .idle:
             suppressNextMenuCloseCollapse = true
+            presentUpdateFeedback(autoCloseAfter: nil)
             updateManager.checkForUpdates(manual: true)
         case .available:
             suppressNextMenuCloseCollapse = true
