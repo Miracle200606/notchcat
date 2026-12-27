@@ -19,7 +19,7 @@ private final class NotchPanel: NSPanel {
 /// - Resting: flat seam on both top AND bottom directly into the hardware notch (ZERO right-side dent!).
 /// - Expanding: slides horizontally out from the notch first, then drops straight down with a gentle spring.
 /// - Collapsing: waits 0.9s, retracts straight UP flush with the notch bottom first, then slides horizontally back into the resting wing (click outside / Esc collapses immediately).
-final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecognizerDelegate {
+final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     private static let wingWidth: CGFloat = 62
     private static let restingShoulder: CGFloat = 9
     private static let expandedShoulder: CGFloat = 14
@@ -51,12 +51,13 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private let pillDot = NSView()
 
     private let cardContent = NSView()
-    private let stateBadge = NSView()
+    private let stateBadge = StardewBoxView()
     private let stateBadgeDot = NSView()
     private let stateLabel = NSTextField(labelWithString: "休息中")
     private let toolLabel = NSTextField(labelWithString: "工具：—")
     private let elapsedLabel = NSTextField(labelWithString: "耗时：--:--")
-    private let musicBar = NSView()
+    private let musicBar = StardewBoxView()
+    private let musicArtworkFrame = StardewBoxView()
     private let musicArtworkView = AnimatedArtworkView()
     private let musicArtworkIcon = NSImageView()
     private let musicTitleLabel = NSTextField(labelWithString: "Apple Music")
@@ -73,23 +74,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private var volumePreviewWork: DispatchWorkItem?
     private var suppressNextMenuCloseCollapse = false
 
-    private let contextMenu = NSMenu()
-    private let menuHeaderItem = NSMenuItem.sectionHeader(title: "NotchCat")
-    private let menuBreedItem = NSMenuItem(title: "小猫品种", action: nil, keyEquivalent: "")
-    private let breedSubmenu = NSMenu(title: "小猫品种")
-    private var breedMenuItems: [CatBreed: NSMenuItem] = [:]
-    private let menuMusicHeaderItem = NSMenuItem.sectionHeader(title: "Apple Music")
-    private let menuPlayPauseItem = NSMenuItem(title: "播放", action: nil, keyEquivalent: "")
-    private let menuPrevItem = NSMenuItem(title: "上一首", action: nil, keyEquivalent: "")
-    private let menuNextItem = NSMenuItem(title: "下一首", action: nil, keyEquivalent: "")
-    private let soundMenuItem = NSMenuItem(title: "开启音效", action: nil, keyEquivalent: "")
-    private let volumeSlider = NSSlider(value: 70, minValue: 0, maxValue: 100, target: nil, action: nil)
-    private let volumeIconButton = NSButton(title: "", target: nil, action: nil)
-    private let volumeValueLabel = NSTextField(labelWithString: "70%")
-    private let updateMainMenuItem = NSMenuItem(title: "检查更新…", action: nil, keyEquivalent: "")
-    private let updateSkipMenuItem = NSMenuItem(title: "跳过此版本", action: nil, keyEquivalent: "")
-    private let updateNotesMenuItem = NSMenuItem(title: "在 GitHub 查看更新说明", action: nil, keyEquivalent: "")
-    private let autoUpdateMenuItem = NSMenuItem(title: "自动检测更新", action: nil, keyEquivalent: "")
+    private let pixelMenu = PixelContextMenu()
     private var lastAppliedState: CatSessionState?
     private var musicPhase: Double = 0
     private var musicSwayIntensity: CGFloat = 0
@@ -175,12 +160,13 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             self?.apply(updateState: newState, previousState: prev)
         }
         updateManager.onBeforeTerminate = { [weak self] in
-            self?.contextMenu.cancelTrackingWithoutAnimation()
+            self?.pixelMenu.dismiss(animated: false)
         }
         startFrameTimer()
     }
 
     func shutdown() {
+        pixelMenu.dismiss(animated: false)
         stopTimers()
         removeExpandedMonitors()
         sounds.shutdown()
@@ -237,18 +223,20 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         cardContent.alphaValue = 0
         cardContent.isHidden = true
 
-        stateBadge.wantsLayer = true
-        stateBadge.layer?.cornerRadius = 9
+        stateBadge.compact = true
+        stateBadge.showRivets = false
 
         stateBadgeDot.wantsLayer = true
-        stateBadgeDot.layer?.cornerRadius = 3.5
+        stateBadgeDot.layer?.cornerRadius = 0
+        stateBadgeDot.layer?.borderWidth = 1.0
+        stateBadgeDot.layer?.borderColor = StardewTheme.ink.cgColor
 
         PixelFont.registerIfNeeded()
         stateLabel.font = PixelFont.ofSize(12)
-        stateLabel.textColor = .white
+        stateLabel.textColor = StardewTheme.ink
 
         toolLabel.font = PixelFont.ofSize(12)
-        toolLabel.textColor = NSColor(calibratedWhite: 0.78, alpha: 1)
+        toolLabel.textColor = StardewTheme.cardTextWarm
         toolLabel.lineBreakMode = .byTruncatingTail
         toolLabel.maximumNumberOfLines = 1
         toolLabel.usesSingleLineMode = true
@@ -256,46 +244,55 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         toolLabel.wantsLayer = true
 
         elapsedLabel.font = PixelFont.ofSize(12)
-        elapsedLabel.textColor = NSColor(calibratedWhite: 0.52, alpha: 1)
+        elapsedLabel.textColor = StardewTheme.cardTextSub
         elapsedLabel.maximumNumberOfLines = 1
         elapsedLabel.usesSingleLineMode = true
 
-        // Sleek monochrome Apple Music mini-player bar
-        musicBar.wantsLayer = true
-        musicBar.layer?.cornerRadius = 11
-        musicBar.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor
+        // Stardew warm-wood & parchment pixel dialog Apple Music bar (outer card stays pure #000000!)
+        musicBar.compact = true
+        musicBar.showRivets = true
+
+        musicArtworkFrame.compact = true
+        musicArtworkFrame.showRivets = false
+        musicArtworkFrame.fillColor = StardewTheme.parchmentHi
+        musicArtworkFrame.borderColor = StardewTheme.woodDark
+        musicArtworkFrame.borderHighlight = StardewTheme.woodMid
+        musicArtworkFrame.borderShadow = StardewTheme.ink
 
         musicArtworkView.wantsLayer = true
-        musicArtworkView.layer?.cornerRadius = 7
+        musicArtworkView.layer?.cornerRadius = 0
         musicArtworkView.layer?.masksToBounds = true
-        musicArtworkView.layer?.backgroundColor = NSColor.white.cgColor
+        musicArtworkView.layer?.backgroundColor = StardewTheme.parchmentHi.cgColor
+        musicArtworkView.layer?.magnificationFilter = .nearest
+        musicArtworkView.layer?.minificationFilter = .nearest
         musicArtworkView.imageScaling = .scaleProportionallyUpOrDown
 
-        let noteCfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .bold)
-        musicArtworkIcon.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: "Apple Music")?
-            .withSymbolConfiguration(noteCfg)
-        musicArtworkIcon.contentTintColor = .black
-        musicArtworkIcon.imageScaling = .scaleProportionallyDown
+        musicArtworkIcon.image = StardewTheme.PixelIcon.note.image(pixelSize: 2.0, primary: StardewTheme.ink)
+        musicArtworkIcon.imageScaling = .scaleNone
 
         musicTitleLabel.font = PixelFont.ofSize(12)
-        musicTitleLabel.textColor = .white
+        musicTitleLabel.textColor = StardewTheme.ink
         musicTitleLabel.lineBreakMode = .byTruncatingTail
         musicTitleLabel.maximumNumberOfLines = 1
+        musicTitleLabel.usesSingleLineMode = true
+        musicTitleLabel.cell?.truncatesLastVisibleLine = true
 
         musicArtistLabel.font = PixelFont.ofSize(12)
-        musicArtistLabel.textColor = NSColor(calibratedWhite: 0.56, alpha: 1)
+        musicArtistLabel.textColor = StardewTheme.textMuted
         musicArtistLabel.lineBreakMode = .byTruncatingTail
         musicArtistLabel.maximumNumberOfLines = 1
+        musicArtistLabel.usesSingleLineMode = true
+        musicArtistLabel.cell?.truncatesLastVisibleLine = true
 
-        styleMusicControlButton(musicPrevButton, symbol: "backward.fill", size: 11, emphasized: false)
+        styleMusicControlButton(musicPrevButton, icon: .prev, emphasized: false)
         musicPrevButton.target = self
         musicPrevButton.action = #selector(musicPrevious)
 
-        styleMusicControlButton(musicPlayPauseButton, symbol: "play.fill", size: 12.5, emphasized: true)
+        styleMusicControlButton(musicPlayPauseButton, icon: .play, emphasized: true)
         musicPlayPauseButton.target = self
         musicPlayPauseButton.action = #selector(musicTogglePlayPause)
 
-        styleMusicControlButton(musicNextButton, symbol: "forward.fill", size: 11, emphasized: false)
+        styleMusicControlButton(musicNextButton, icon: .next, emphasized: false)
         musicNextButton.target = self
         musicNextButton.action = #selector(musicNext)
 
@@ -324,7 +321,8 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         cardContent.addSubview(toolLabel)
         cardContent.addSubview(elapsedLabel)
         cardContent.addSubview(musicBar)
-        musicBar.addSubview(musicArtworkView)
+        musicBar.addSubview(musicArtworkFrame)
+        musicArtworkFrame.addSubview(musicArtworkView)
         musicArtworkView.addSubview(musicArtworkIcon)
         musicBar.addSubview(musicTitleLabel)
         musicBar.addSubview(musicArtistLabel)
@@ -365,318 +363,225 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         button.wantsLayer = true
         button.disableDefaultHighlight()
         button.font = PixelFont.ofSize(12)
-        button.contentTintColor = primary ? .black : NSColor(calibratedWhite: 0.88, alpha: 1)
-        button.layer?.cornerRadius = 9
+        button.pixelStyle = primary ? .primary : .secondary
         button.hoverScale = 1.03
         button.pressScale = 0.955
-        if primary {
-            button.baseBgColor = NSColor(calibratedWhite: 0.96, alpha: 1.0).cgColor
-            button.hoverBgColor = NSColor.white.cgColor
-            button.pressBgColor = NSColor(calibratedWhite: 0.82, alpha: 1.0).cgColor
-        } else {
-            button.baseBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
-            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.25).cgColor
-            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.34).cgColor
-        }
-        button.layer?.backgroundColor = button.baseBgColor
+        button.layer?.backgroundColor = NSColor.clear.cgColor
     }
 
-    private func styleMusicControlButton(_ button: AnimatedPillButton, symbol: String, size: CGFloat, emphasized: Bool) {
+    private func styleMusicControlButton(_ button: AnimatedPillButton, icon: StardewTheme.PixelIcon, emphasized: Bool) {
         button.isBordered = false
         button.wantsLayer = true
         button.disableDefaultHighlight()
-        button.imagePosition = .imageOnly
-        button.contentTintColor = emphasized ? .white : NSColor(calibratedWhite: 0.88, alpha: 1)
-        let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: symbol)?.withSymbolConfiguration(cfg)
-        button.layer?.cornerRadius = emphasized ? 13 : 12
-        button.hoverScale = 1.14
-        button.pressScale = 0.84
-        if emphasized {
-            button.baseBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
-            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.32).cgColor
-            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.42).cgColor
-        } else {
-            button.baseBgColor = NSColor.clear.cgColor
-            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
-            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.28).cgColor
-        }
-        button.layer?.backgroundColor = button.baseBgColor
+        button.pixelStyle = emphasized ? .primary : .ghost
+        button.pixelIcon = icon
+        button.pixelIconSize = emphasized ? 1.5 : 1.0
+        button.hoverScale = 1.12
+        button.pressScale = 0.88
+        button.layer?.backgroundColor = NSColor.clear.cgColor
     }
 
     private func setupMenu() {
-        contextMenu.delegate = self
-        contextMenu.autoenablesItems = false
-
-        // Header: live app version & cat state
-        menuHeaderItem.isEnabled = false
-        contextMenu.addItem(menuHeaderItem)
-        contextMenu.addItem(NSMenuItem.separator())
-
-        // Antigravity section
-        let openItem = makeMenuItem(title: "打开 Antigravity", symbol: "arrow.up.forward.app", action: #selector(openAntigravity))
-        let resetItem = makeMenuItem(title: "重置为空闲", symbol: "arrow.counterclockwise", action: #selector(resetIdle))
-        contextMenu.addItem(openItem)
-        contextMenu.addItem(resetItem)
-        contextMenu.addItem(NSMenuItem.separator())
-
-        // Cat breed switcher submenu (5 handcrafted breeds)
-        menuBreedItem.image = menuSymbol("cat.fill")
-        menuBreedItem.submenu = breedSubmenu
-        breedSubmenu.autoenablesItems = false
-        for breed in CatBreed.allCases {
-            let item = NSMenuItem(title: breed.displayName, action: #selector(selectBreed(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = breed.rawValue
-            item.image = makeBreedSwatchImage(color: breed.swatchNSColor)
-            breedSubmenu.addItem(item)
-            breedMenuItems[breed] = item
+        pixelMenu.onWillOpen = { [weak self] in
+            guard let self else { return }
+            self.isMenuOpen = true
+            self.hoverCloseWork?.cancel(); self.hoverCloseWork = nil
+            self.autoCloseWork?.cancel(); self.autoCloseWork = nil
+            self.updateAutoCloseWork?.cancel(); self.updateAutoCloseWork = nil
+            self.refreshMenuState()
         }
-        contextMenu.addItem(menuBreedItem)
-        contextMenu.addItem(NSMenuItem.separator())
-
-        // Apple Music section
-        menuMusicHeaderItem.isEnabled = false
-        contextMenu.addItem(menuMusicHeaderItem)
-
-        menuPlayPauseItem.target = self
-        menuPlayPauseItem.action = #selector(musicTogglePlayPause)
-        menuPrevItem.target = self
-        menuPrevItem.action = #selector(musicPrevious)
-        menuPrevItem.image = menuSymbol("backward.fill")
-        menuNextItem.target = self
-        menuNextItem.action = #selector(musicNext)
-        menuNextItem.image = menuSymbol("forward.fill")
-        let openMusicItem = makeMenuItem(title: "打开 Apple Music", symbol: "music.note", action: #selector(openAppleMusic))
-
-        contextMenu.addItem(menuPlayPauseItem)
-        contextMenu.addItem(menuPrevItem)
-        contextMenu.addItem(menuNextItem)
-        contextMenu.addItem(openMusicItem)
-        contextMenu.addItem(NSMenuItem.separator())
-
-        // Sound & Volume section
-        let soundHeader = NSMenuItem.sectionHeader(title: "音效与音量")
-        contextMenu.addItem(soundHeader)
-
-        soundMenuItem.target = self
-        soundMenuItem.action = #selector(toggleSound)
-        contextMenu.addItem(soundMenuItem)
-
-        let volumeItem = NSMenuItem()
-        volumeItem.view = buildVolumeSliderView()
-        contextMenu.addItem(volumeItem)
-        contextMenu.addItem(NSMenuItem.separator())
-
-        // Update section
-        let updateHeader = NSMenuItem.sectionHeader(title: "更新")
-        contextMenu.addItem(updateHeader)
-
-        updateMainMenuItem.target = self
-        updateMainMenuItem.action = #selector(handleUpdateMenuPrimary)
-        contextMenu.addItem(updateMainMenuItem)
-
-        updateSkipMenuItem.target = self
-        updateSkipMenuItem.action = #selector(skipUpdateVersion)
-        updateSkipMenuItem.image = menuSymbol("forward.end")
-        updateSkipMenuItem.isHidden = true
-        contextMenu.addItem(updateSkipMenuItem)
-
-        updateNotesMenuItem.target = self
-        updateNotesMenuItem.action = #selector(openUpdateReleaseNotes)
-        updateNotesMenuItem.image = menuSymbol("safari")
-        updateNotesMenuItem.isHidden = true
-        contextMenu.addItem(updateNotesMenuItem)
-
-        autoUpdateMenuItem.target = self
-        autoUpdateMenuItem.action = #selector(toggleAutoUpdate)
-        autoUpdateMenuItem.image = menuSymbol("arrow.triangle.2.circlepath")
-        contextMenu.addItem(autoUpdateMenuItem)
-        contextMenu.addItem(NSMenuItem.separator())
-
-        // Quit
-        let quitItem = makeMenuItem(title: "退出 NotchCat", symbol: "power", action: #selector(quitApp), keyEquivalent: "q")
-        contextMenu.addItem(quitItem)
-
-        refreshMenuState()
-    }
-
-    private func makeMenuItem(title: String, symbol: String, action: Selector, keyEquivalent: String = "") -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
-        item.target = self
-        item.image = menuSymbol(symbol)
-        return item
-    }
-
-    private func menuSymbol(_ name: String) -> NSImage? {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
-        return NSImage(systemSymbolName: name, accessibilityDescription: name)?.withSymbolConfiguration(cfg)
-    }
-
-    private func makeBreedSwatchImage(color: NSColor) -> NSImage {
-        let size = NSSize(width: 12, height: 12)
-        let img = NSImage(size: size)
-        img.lockFocus()
-        let rect = NSRect(x: 1, y: 1, width: 10, height: 10)
-        color.setFill()
-        NSBezierPath(ovalIn: rect).fill()
-        NSColor(calibratedWhite: 1.0, alpha: 0.35).setStroke()
-        let border = NSBezierPath(ovalIn: rect.insetBy(dx: 0.5, dy: 0.5))
-        border.lineWidth = 1.0
-        border.stroke()
-        img.unlockFocus()
-        return img
-    }
-
-    private func buildVolumeSliderView() -> NSView {
-        let row = NSView(frame: NSRect(x: 0, y: 0, width: 228, height: 30))
-
-        volumeIconButton.frame = NSRect(x: 16, y: 4, width: 22, height: 22)
-        volumeIconButton.isBordered = false
-        volumeIconButton.imagePosition = .imageOnly
-        volumeIconButton.target = self
-        volumeIconButton.action = #selector(toggleSound)
-
-        volumeSlider.frame = NSRect(x: 42, y: 5, width: 134, height: 20)
-        volumeSlider.controlSize = .small
-        volumeSlider.isContinuous = true
-        volumeSlider.target = self
-        volumeSlider.action = #selector(volumeSliderChanged(_:))
-
-        volumeValueLabel.frame = NSRect(x: 180, y: 7, width: 36, height: 16)
-        volumeValueLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        volumeValueLabel.textColor = .secondaryLabelColor
-        volumeValueLabel.alignment = .right
-
-        row.addSubview(volumeIconButton)
-        row.addSubview(volumeSlider)
-        row.addSubview(volumeValueLabel)
-        return row
-    }
-
-    func menuWillOpen(_ menu: NSMenu) {
-        isMenuOpen = true
-        hoverCloseWork?.cancel(); hoverCloseWork = nil
-        autoCloseWork?.cancel(); autoCloseWork = nil
-        updateAutoCloseWork?.cancel(); updateAutoCloseWork = nil
-        refreshMenuState()
-    }
-
-    func menuDidClose(_ menu: NSMenu) {
-        isMenuOpen = false
-        let suppress = suppressNextMenuCloseCollapse
-        suppressNextMenuCloseCollapse = false
-        guard !suppress else { return }
-        // Re-evaluate hover state gently after menu closes so card only folds if pointer actually left
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.isExpanded, !self.isMenuOpen else { return }
-            let mouse = NSEvent.mouseLocation
-            let active = self.screenRect(for: self.currentExpandedRect()).insetBy(dx: -4, dy: -4)
-            let trigger = self.screenRect(for: self.currentRestingRect()).insetBy(dx: -4, dy: -4)
-            let inside = active.contains(mouse) || trigger.contains(mouse)
-            self.pointerInside = inside
-            if !inside {
-                self.handleHoverChange(inside: false)
+        pixelMenu.onDidClose = { [weak self] in
+            guard let self else { return }
+            self.isMenuOpen = false
+            let suppress = self.suppressNextMenuCloseCollapse
+            self.suppressNextMenuCloseCollapse = false
+            guard !suppress else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isExpanded, !self.isMenuOpen else { return }
+                let mouse = NSEvent.mouseLocation
+                let active = self.screenRect(for: self.currentExpandedRect()).insetBy(dx: -4, dy: -4)
+                let trigger = self.screenRect(for: self.currentRestingRect()).insetBy(dx: -4, dy: -4)
+                let inside = active.contains(mouse) || trigger.contains(mouse)
+                self.pointerInside = inside
+                if !inside {
+                    self.handleHoverChange(inside: false)
+                }
             }
         }
+        pixelMenu.submenuEntriesProvider = { [weak self] in
+            guard let self else { return [] }
+            return CatBreed.allCases.map { breed in
+                .breedOption(breed: breed, selected: breed == self.heroCat.breed) { [weak self] in
+                    self?.applySelectedBreed(breed)
+                }
+            }
+        }
+        refreshMenuState()
+    }
+
+    private func buildPixelMenuEntries() -> [PixelMenuEntry] {
+        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
+        let m = music.info
+        let musicTitle: String
+        if !m.title.isEmpty {
+            let shortTitle = m.title.count > 16 ? String(m.title.prefix(15)) + "…" : m.title
+            musicTitle = m.isPlaying ? "正在播放 · \(shortTitle)" : "已暂停 · \(shortTitle)"
+        } else {
+            musicTitle = "Apple Music"
+        }
+
+        let effectiveVol = sounds.isEnabled ? Int((sounds.volume * 100.0).rounded()) : 0
+        let isMuted = !sounds.isEnabled || sounds.volume <= 0.005
+
+        var entries: [PixelMenuEntry] = [
+            .header(text: "NotchCat v\(ver) · \(store.snapshot.state.label)", leftIcon: .heart, rightIcon: .leaf),
+            .divider,
+            .action(id: "open", title: "打开 Antigravity", icon: .antigravity) { [weak self] in
+                self?.openAntigravity()
+            },
+            .action(id: "reset", title: "重置为空闲", icon: .reset) { [weak self] in
+                self?.resetIdle()
+            },
+            .action(
+                id: "breed",
+                title: "小猫品种（\(heroCat.breed.displayName)）",
+                icon: .cat,
+                hasSubmenu: true
+            ),
+            .divider,
+            .section(title: musicTitle, icon: .note),
+            .action(id: "play", title: m.isPlaying ? "暂停播放" : "播放音乐", icon: m.isPlaying ? .pause : .play) { [weak self] in
+                self?.musicTogglePlayPause()
+            },
+            .action(id: "prev", title: "上一首", icon: .prev, enabled: m.isRunning) { [weak self] in
+                self?.musicPrevious()
+            },
+            .action(id: "next", title: "下一首", icon: .next, enabled: m.isRunning) { [weak self] in
+                self?.musicNext()
+            },
+            .action(id: "openMusic", title: "打开 Apple Music", icon: .note) { [weak self] in
+                self?.openAppleMusic()
+            },
+            .divider,
+            .section(title: "音效与音量", icon: isMuted ? .mute : .speaker),
+            .action(id: "toggleSound", title: "开启音效", icon: .speaker, checked: !isMuted) { [weak self] in
+                self?.toggleSound()
+            },
+            .volumeBar(
+                percent: effectiveVol,
+                isMuted: isMuted,
+                onToggleMute: { [weak self] in self?.toggleSound() },
+                onChange: { [weak self] pct in self?.applyVolumePercent(pct) }
+            ),
+            .divider,
+            .section(title: "更新", icon: .star)
+        ]
+
+        // Update section items matching all 9 states
+        switch updateManager.state {
+        case .idle:
+            entries.append(.action(id: "upd", title: "检查更新…", icon: .download) { [weak self] in
+                self?.handleUpdateMenuPrimary()
+            })
+        case .checking:
+            entries.append(.action(id: "upd", title: "正在检查更新…", icon: .star, enabled: false))
+        case .upToDate(let v):
+            entries.append(.action(id: "upd", title: "已是最新 (v\(v))", icon: .check, enabled: false))
+        case .available(let manifest, _):
+            entries.append(.action(id: "upd", title: "一键更新至 \(manifest.tag)", icon: .download) { [weak self] in
+                self?.handleUpdateMenuPrimary()
+            })
+            entries.append(.action(id: "skip", title: "跳过 \(manifest.tag)", icon: .skip) { [weak self] in
+                self?.skipUpdateVersion()
+            })
+            entries.append(.action(id: "notes", title: "查看更新说明", icon: .globe) { [weak self] in
+                self?.openUpdateReleaseNotes()
+            })
+        case .downloading(let manifest, let progress):
+            let pct = Int((progress * 100.0).rounded())
+            entries.append(.action(id: "upd", title: "下载 \(manifest.tag) \(pct)% · 取消", icon: .close) { [weak self] in
+                self?.handleUpdateMenuPrimary()
+            })
+        case .verifying(let manifest):
+            entries.append(.action(id: "upd", title: "校验 \(manifest.tag) · 取消", icon: .close) { [weak self] in
+                self?.handleUpdateMenuPrimary()
+            })
+        case .installing(let manifest):
+            entries.append(.action(id: "upd", title: "准备重启至 \(manifest.tag)…", icon: .check, enabled: false))
+        case .manualRequired:
+            entries.append(.action(id: "upd", title: "前往 GitHub 手动下载…", icon: .globe) { [weak self] in
+                self?.handleUpdateMenuPrimary()
+            })
+        case .failed(_, let manifest):
+            entries.append(.action(id: "upd", title: "更新失败 · 重试检查", icon: .warning) { [weak self] in
+                self?.handleUpdateMenuPrimary()
+            })
+            if manifest != nil {
+                entries.append(.action(id: "notes", title: "查看更新说明", icon: .globe) { [weak self] in
+                    self?.openUpdateReleaseNotes()
+                })
+            }
+        }
+
+        let isInstalling: Bool
+        if case .installing = updateManager.state { isInstalling = true } else { isInstalling = false }
+        entries.append(.action(
+            id: "autoUpd",
+            title: "自动检测更新",
+            icon: .star,
+            enabled: !isInstalling,
+            checked: updateManager.isAutoCheckEnabled
+        ) { [weak self] in
+            self?.toggleAutoUpdate()
+        })
+
+        entries.append(.divider)
+        entries.append(.action(id: "quit", title: "退出 NotchCat", icon: .exit) { [weak self] in
+            self?.quitApp()
+        })
+
+        return entries
     }
 
     private func refreshMenuState() {
-        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
-        menuHeaderItem.title = "NotchCat v\(ver) · \(heroCat.breed.displayName) · \(store.snapshot.state.label)"
         openButton.isEnabled = (NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.antigravity") != nil)
-        menuBreedItem.title = "小猫品种（\(heroCat.breed.displayName)）"
-        for (breed, item) in breedMenuItems {
-            item.state = (breed == heroCat.breed) ? .on : .off
+        if pixelMenu.isOpen {
+            pixelMenu.updateEntries(buildPixelMenuEntries())
         }
-
-        let m = music.info
-        if !m.title.isEmpty {
-            let shortTitle = m.title.count > 18 ? String(m.title.prefix(17)) + "…" : m.title
-            menuMusicHeaderItem.title = m.isPlaying ? "正在播放 · \(shortTitle)" : "已暂停 · \(shortTitle)"
-        } else {
-            menuMusicHeaderItem.title = "Apple Music · 未在播放"
-        }
-        menuPlayPauseItem.title = m.isPlaying ? "暂停播放" : "播放音乐"
-        menuPlayPauseItem.image = menuSymbol(m.isPlaying ? "pause.fill" : "play.fill")
-        menuPrevItem.isEnabled = m.isRunning
-        menuNextItem.isEnabled = m.isRunning
-
-        let effectiveVol = sounds.isEnabled ? Int((sounds.volume * 100.0).rounded()) : 0
-        soundMenuItem.state = (sounds.isEnabled && sounds.volume > 0.005) ? .on : .off
-        soundMenuItem.image = menuSymbol(volumeSymbolName(for: effectiveVol))
-        volumeSlider.doubleValue = Double(effectiveVol)
-        volumeValueLabel.stringValue = "\(effectiveVol)%"
-        volumeIconButton.image = menuSymbol(volumeSymbolName(for: effectiveVol))
-
-        refreshUpdateMenuState()
     }
 
     private func refreshUpdateMenuState() {
-        updateSkipMenuItem.isHidden = true
-        updateNotesMenuItem.isHidden = true
-
-        switch updateManager.state {
-        case .idle:
-            updateMainMenuItem.title = "检查更新…"
-            updateMainMenuItem.image = menuSymbol("arrow.triangle.2.circlepath")
-            updateMainMenuItem.isEnabled = true
-        case .checking:
-            updateMainMenuItem.title = "正在检查更新…"
-            updateMainMenuItem.image = menuSymbol("arrow.triangle.2.circlepath")
-            updateMainMenuItem.isEnabled = false
-        case .upToDate(let v):
-            updateMainMenuItem.title = "已是最新版本 (v\(v))"
-            updateMainMenuItem.image = menuSymbol("checkmark.circle")
-            updateMainMenuItem.isEnabled = false
-        case .available(let m, _):
-            updateMainMenuItem.title = "一键更新至 \(m.tag)"
-            updateMainMenuItem.image = menuSymbol("arrow.down.circle.fill")
-            updateMainMenuItem.isEnabled = true
-            updateSkipMenuItem.title = "跳过 \(m.tag)"
-            updateSkipMenuItem.isHidden = false
-            updateNotesMenuItem.isHidden = false
-        case .downloading(let m, let progress):
-            let pct = Int((progress * 100.0).rounded())
-            updateMainMenuItem.title = "正在下载 \(m.tag) (\(pct)%) · 取消"
-            updateMainMenuItem.image = menuSymbol("xmark.circle")
-            updateMainMenuItem.isEnabled = true
-        case .verifying(let m):
-            updateMainMenuItem.title = "正在校验 \(m.tag) · 取消"
-            updateMainMenuItem.image = menuSymbol("xmark.circle")
-            updateMainMenuItem.isEnabled = true
-        case .installing(let m):
-            updateMainMenuItem.title = "正在准备重启至 \(m.tag)…"
-            updateMainMenuItem.image = menuSymbol("arrow.clockwise.circle")
-            updateMainMenuItem.isEnabled = false
-        case .manualRequired:
-            updateMainMenuItem.title = "前往 GitHub 手动下载…"
-            updateMainMenuItem.image = menuSymbol("arrow.up.right.square")
-            updateMainMenuItem.isEnabled = true
-        case .failed(_, let m):
-            updateMainMenuItem.title = "更新失败 · 重试检查"
-            updateMainMenuItem.image = menuSymbol("exclamationmark.circle")
-            updateMainMenuItem.isEnabled = true
-            updateNotesMenuItem.isHidden = (m == nil)
+        if pixelMenu.isOpen {
+            pixelMenu.updateEntries(buildPixelMenuEntries())
         }
-
-        let autoOn = updateManager.isAutoCheckEnabled
-        autoUpdateMenuItem.state = autoOn ? .on : .off
-        if case .installing = updateManager.state {
-            autoUpdateMenuItem.isEnabled = false
-        } else {
-            autoUpdateMenuItem.isEnabled = true
-        }
-        autoUpdateMenuItem.toolTip = autoOn
-            ? "默认开启，每 24 小时检测一次 GitHub Release"
-            : "已关闭，无后台联网；仅在手动点击检查更新时联网"
     }
 
-    private func volumeSymbolName(for percent: Int) -> String {
-        if percent <= 0 { return "speaker.slash.fill" }
-        if percent < 35 { return "speaker.wave.1.fill" }
-        if percent < 70 { return "speaker.wave.2.fill" }
-        return "speaker.wave.3.fill"
+    private func applySelectedBreed(_ breed: CatBreed) {
+        CatBreed.saved = breed
+        heroCat.breed = breed
+        refreshMenuState()
+        triggerPetBounce()
+        heroCat.triggerBreedGreeting()
+        if !screenAsleep {
+            sounds.play(.open, ignoreCooldown: true)
+        }
+    }
+
+    private func applyVolumePercent(_ pct: Int) {
+        let clamped = max(0, min(100, pct))
+        sounds.volume = Float(clamped) / 100.0
+        sounds.isEnabled = clamped > 0
+        volumePreviewWork?.cancel()
+        volumePreviewWork = nil
+        if clamped > 0 {
+            let work = DispatchWorkItem { [weak self] in
+                self?.sounds.play(.open)
+            }
+            volumePreviewWork = work
+            RunLoop.main.add(Timer(fire: Date().addingTimeInterval(0.16), interval: 0, repeats: false) { _ in
+                work.perform()
+            }, forMode: .common)
+        }
     }
 
     private func setupNotifications() {
@@ -716,7 +621,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private func handleActiveSpaceDidChange() {
         suppressNextMenuCloseCollapse = false
         if isMenuOpen {
-            contextMenu.cancelTrackingWithoutAnimation()
+            pixelMenu.dismiss(animated: false)
             isMenuOpen = false
         }
         if isExpanded {
@@ -992,14 +897,14 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         cardContent.alphaValue = contentAlpha
         cardContent.isHidden = contentAlpha < 0.02
 
-        // Top section: status badge, tool, elapsed (beside cat, aligned for crisp 12pt Fusion Pixel)
+        // Top section: Stardew mini pixel status badge, warm cream tool & elapsed labels
         stateBadge.frame = NSRect(x: 120, y: contentH - 36, width: 88, height: 22)
-        stateBadgeDot.frame = NSRect(x: 8, y: 7.5, width: 7, height: 7)
+        stateBadgeDot.frame = NSRect(x: 8, y: 7, width: 8, height: 8)
         stateLabel.frame = NSRect(x: 20, y: 3.5, width: 62, height: 15)
         toolLabel.frame = NSRect(x: 120, y: contentH - 63, width: cardW - 134, height: 18)
         elapsedLabel.frame = NSRect(x: 120, y: contentH - 84, width: cardW - 134, height: 17)
 
-        // Middle section: sleek monochrome Apple Music mini-player bar (42pt for crisp 2-line 12pt pixel font)
+        // Middle section: Stardew warm-wood & parchment Apple Music dialog bar
         let barW = cardW - 32
         let musicPhaseIn = max(0, min(1, (dt - 0.22) / 0.72))
         let musicEase = 1.0 - pow(1.0 - musicPhaseIn, 3.0)
@@ -1007,10 +912,11 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         let musicBarY: CGFloat = isUpdateBannerVisible ? 86 : 48
         setFrameIfNeeded(musicBar, NSRect(x: 16, y: musicBarY + musicShiftY, width: barW, height: 42))
         musicBar.alphaValue = musicEase
-        setFrameIfNeeded(musicArtworkView, NSRect(x: 6, y: 6, width: 30, height: 30))
-        setFrameIfNeeded(musicArtworkIcon, NSRect(x: 5, y: 5, width: 20, height: 20))
-        setFrameIfNeeded(musicTitleLabel, NSRect(x: 43, y: 21, width: barW - 130, height: 16))
-        setFrameIfNeeded(musicArtistLabel, NSRect(x: 43, y: 5, width: barW - 130, height: 15))
+        setFrameIfNeeded(musicArtworkFrame, NSRect(x: 6, y: 6, width: 30, height: 30))
+        setFrameIfNeeded(musicArtworkView, NSRect(x: 3, y: 3, width: 24, height: 24))
+        setFrameIfNeeded(musicArtworkIcon, NSRect(x: 5, y: 5, width: 14, height: 14))
+        setFrameIfNeeded(musicTitleLabel, NSRect(x: 42, y: 21, width: barW - 134, height: 16))
+        setFrameIfNeeded(musicArtistLabel, NSRect(x: 42, y: 5, width: barW - 134, height: 15))
         setFrameIfNeeded(musicPrevButton, NSRect(x: barW - 84, y: 9, width: 24, height: 24))
         setFrameIfNeeded(musicPlayPauseButton, NSRect(x: barW - 58, y: 8, width: 26, height: 26))
         setFrameIfNeeded(musicNextButton, NSRect(x: barW - 30, y: 9, width: 24, height: 24))
@@ -1294,8 +1200,10 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         heroCat.state = snapshot.state
         let dotColor = dotNSColor(for: snapshot.state)
         stateBadgeDot.layer?.backgroundColor = dotColor.cgColor
-        stateBadge.layer?.backgroundColor = dotColor.withAlphaComponent(0.18).cgColor
+        stateBadge.fillColor = StardewTheme.parchment
+        stateBadge.borderColor = StardewTheme.woodMid
         stateLabel.stringValue = snapshot.state.label
+        stateLabel.textColor = StardewTheme.ink
         updateToolLabel(for: snapshot)
         updateElapsedText()
         refreshPillDotColor()
@@ -1348,26 +1256,25 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
 
         if let art = musicInfo.artwork {
             musicArtworkView.image = art
-            musicArtworkView.layer?.backgroundColor = NSColor(calibratedWhite: 0.14, alpha: 1).cgColor
+            musicArtworkView.layer?.backgroundColor = StardewTheme.woodDark.cgColor
             musicArtworkIcon.isHidden = true
         } else {
             musicArtworkView.image = nil
-            musicArtworkView.layer?.backgroundColor = NSColor.white.cgColor
+            musicArtworkView.layer?.backgroundColor = StardewTheme.parchmentHi.cgColor
             musicArtworkIcon.isHidden = false
         }
 
-        let symbolName = musicInfo.isPlaying ? "pause.fill" : "play.fill"
-        let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
-        musicPlayPauseButton.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: symbolName)?.withSymbolConfiguration(cfg)
+        musicPlayPauseButton.pixelIcon = musicInfo.isPlaying ? .pause : .play
         if let prevPlaying = lastMusicPlayingState, prevPlaying != musicInfo.isPlaying, isExpanded {
             musicPlayPauseButton.playPop()
         }
         lastMusicPlayingState = musicInfo.isPlaying
-        musicBar.layer?.backgroundColor = musicInfo.isPlaying
-            ? NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
-            : NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor
-        musicBar.layer?.borderWidth = musicInfo.isPlaying ? 1.0 : 0.0
-        musicBar.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
+        musicBar.borderColor = musicInfo.isPlaying ? StardewTheme.goldFill : StardewTheme.woodMid
+        musicBar.borderHighlight = musicInfo.isPlaying ? StardewTheme.goldHi : StardewTheme.woodLight
+        musicBar.borderShadow = musicInfo.isPlaying ? StardewTheme.goldLo : StardewTheme.woodShadow
+        if pixelMenu.isOpen {
+            pixelMenu.updateEntries(buildPixelMenuEntries())
+        }
     }
 
     private func refreshPillDotColor() {
@@ -1382,14 +1289,14 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         let friendlyTool = snapshot.lastTool.map { Self.friendlyToolName($0) }
         let prefix: String
         let value: String
-        let prefixColor = NSColor(calibratedWhite: 0.48, alpha: 1)
+        let prefixColor = StardewTheme.cardTextSub
         let valueColor: NSColor
 
         switch snapshot.state {
         case .idle:
             prefix = "状态 "
             value = "待命中 · 随时开工"
-            valueColor = NSColor(calibratedWhite: 0.62, alpha: 1)
+            valueColor = StardewTheme.cardTextWarm
         case .thinking:
             if let tool = friendlyTool {
                 prefix = "上步 "
@@ -1398,19 +1305,19 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
                 prefix = "思考 "
                 value = "梳理思路中..."
             }
-            valueColor = NSColor(calibratedRed: 0.84, green: 0.78, blue: 1.0, alpha: 1)
+            valueColor = NSColor(calibratedRed: 0.96, green: 0.86, blue: 0.62, alpha: 1)
         case .working:
             prefix = "正在 "
             value = friendlyTool ?? "执行任务中..."
-            valueColor = NSColor(calibratedWhite: 0.94, alpha: 1)
+            valueColor = StardewTheme.parchmentHi
         case .done:
             prefix = "完成 "
             value = friendlyTool ?? "本轮任务已结束"
-            valueColor = NSColor(calibratedRed: 0.64, green: 0.96, blue: 0.78, alpha: 1)
+            valueColor = StardewTheme.greenLeafHi
         case .error:
             prefix = "异常 "
             value = friendlyTool ?? "执行中断"
-            valueColor = NSColor(calibratedRed: 1.0, green: 0.62, blue: 0.64, alpha: 1)
+            valueColor = StardewTheme.heartHi
         }
 
         let combined = prefix + value
@@ -1583,19 +1490,6 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         setFrameRate(high: true)
     }
 
-    @objc private func selectBreed(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let breed = CatBreed(rawValue: raw) else { return }
-        CatBreed.saved = breed
-        heroCat.breed = breed
-        refreshMenuState()
-        triggerPetBounce()
-        heroCat.triggerBreedGreeting()
-        if !screenAsleep {
-            sounds.play(.open, ignoreCooldown: true)
-        }
-    }
-
     @objc private func toggleSound() {
         if !sounds.isEnabled || sounds.volume <= 0.005 {
             sounds.isEnabled = true
@@ -1607,31 +1501,6 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         } else {
             sounds.isEnabled = false
             refreshMenuState()
-        }
-    }
-
-    @objc private func volumeSliderChanged(_ sender: NSSlider) {
-        let pct = Int(sender.doubleValue.rounded())
-        let norm = Float(pct) / 100.0
-        sounds.volume = norm
-        sounds.isEnabled = pct > 0
-        volumeValueLabel.stringValue = "\(pct)%"
-        let sym = menuSymbol(volumeSymbolName(for: pct))
-        volumeIconButton.image = sym
-        soundMenuItem.image = sym
-        soundMenuItem.state = pct > 0 ? .on : .off
-
-        // Debounced preview chime (works reliably inside NSMenu tracking & keyboard arrow adjusts).
-        volumePreviewWork?.cancel()
-        volumePreviewWork = nil
-        if pct > 0 {
-            let work = DispatchWorkItem { [weak self] in
-                self?.sounds.play(.open)
-            }
-            volumePreviewWork = work
-            RunLoop.main.add(Timer(fire: Date().addingTimeInterval(0.16), interval: 0, repeats: false) { _ in
-                work.perform()
-            }, forMode: .common)
         }
     }
 
@@ -1652,7 +1521,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     }
 
     @objc private func handleRightClick(_ sender: NSClickGestureRecognizer) {
-        contextMenu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        pixelMenu.show(entries: buildPixelMenuEntries(), at: NSEvent.mouseLocation)
     }
 
     @objc private func openAntigravity() {

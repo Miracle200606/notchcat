@@ -8,9 +8,26 @@ import QuartzCore
 ///   `ignoresMouseEvents` toggles dynamically on an `LSUIElement` app).
 /// - Uses center-pivoted `CATransform3D` so AppKit `frame` layout never conflicts with `anchorPoint`.
 final class AnimatedPillButton: NSButton {
+    enum PixelStyle {
+        case none
+        case primary   // golden amber Stardew wood button
+        case secondary // warm cream oak Stardew button
+        case ghost     // flat icon button with warm pixel hover frame
+    }
+
+    var pixelStyle: PixelStyle = .none {
+        didSet { needsDisplay = true }
+    }
+    var pixelIcon: StardewTheme.PixelIcon? {
+        didSet { needsDisplay = true }
+    }
+    var pixelIconSize: CGFloat = 1.0 {
+        didSet { needsDisplay = true }
+    }
+
     var baseBgColor: CGColor = NSColor.clear.cgColor {
         didSet {
-            if !isHovered && !isPressed {
+            if pixelStyle == .none && !isHovered && !isPressed {
                 layer?.backgroundColor = baseBgColor
             }
         }
@@ -23,6 +40,49 @@ final class AnimatedPillButton: NSButton {
 
     private var isHovered = false
     private var isPressed = false
+
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard pixelStyle != .none else {
+            super.draw(dirtyRect)
+            return
+        }
+        switch pixelStyle {
+        case .primary:
+            StardewTheme.drawPixelButton(in: bounds, primary: true, hovered: isHovered, pressed: isPressed, enabled: isEnabled)
+        case .secondary:
+            StardewTheme.drawPixelButton(in: bounds, primary: false, hovered: isHovered, pressed: isPressed, enabled: isEnabled)
+        case .ghost:
+            if isHovered || isPressed {
+                StardewTheme.drawPixelButton(in: bounds, primary: false, hovered: isHovered, pressed: isPressed, enabled: isEnabled)
+            }
+        case .none:
+            break
+        }
+
+        if let icon = pixelIcon {
+            let rows = icon.bitmap
+            let cols = rows.first?.count ?? 0
+            let iw = CGFloat(cols) * pixelIconSize
+            let ih = CGFloat(rows.count) * pixelIconSize
+            let ox = floor((bounds.width - iw) * 0.5)
+            let oy = floor((bounds.height - ih) * 0.5) + (isPressed ? -1 : 0)
+            icon.draw(at: CGPoint(x: ox, y: oy), pixelSize: pixelIconSize, primary: isEnabled ? StardewTheme.ink : StardewTheme.textDisabled)
+        } else if !title.isEmpty {
+            let style = NSMutableParagraphStyle()
+            style.alignment = .center
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font ?? PixelFont.ofSize(12),
+                .foregroundColor: isEnabled ? StardewTheme.ink : StardewTheme.textDisabled,
+                .paragraphStyle: style
+            ]
+            let attr = NSAttributedString(string: title, attributes: attrs)
+            let sz = attr.size()
+            let ty = floor((bounds.height - sz.height) * 0.5) + (isPressed ? -1 : 0)
+            attr.draw(in: NSRect(x: 2, y: ty, width: bounds.width - 4, height: sz.height + 1))
+        }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -46,12 +106,14 @@ final class AnimatedPillButton: NSButton {
         guard isEnabled else {
             if isHovered {
                 isHovered = false
+                if pixelStyle != .none { needsDisplay = true }
                 animateState(scale: 1.0, bg: baseBgColor, spring: true, stiffness: 360, damping: 26)
             }
             return
         }
         guard hovered != isHovered else { return }
         isHovered = hovered
+        if pixelStyle != .none { needsDisplay = true }
         guard !isPressed else { return }
         if hovered {
             animateState(scale: hoverScale, bg: hoverBgColor, spring: true, stiffness: 440, damping: 22)
@@ -63,6 +125,7 @@ final class AnimatedPillButton: NSButton {
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         isPressed = true
+        if pixelStyle != .none { needsDisplay = true }
         animateState(scale: pressScale, bg: pressBgColor, spring: false, duration: 0.065)
 
         var inside = true
@@ -97,6 +160,7 @@ final class AnimatedPillButton: NSButton {
 
         isPressed = false
         isHovered = inside
+        if pixelStyle != .none { needsDisplay = true }
         animateState(
             scale: inside ? hoverScale : 1.0,
             bg: inside ? hoverBgColor : baseBgColor,
@@ -134,7 +198,12 @@ final class AnimatedPillButton: NSButton {
         CATransaction.setDisableActions(true)
         layer.removeAllAnimations()
         layer.transform = CATransform3DIdentity
-        layer.backgroundColor = baseBgColor
+        if pixelStyle == .none {
+            layer.backgroundColor = baseBgColor
+        } else {
+            layer.backgroundColor = NSColor.clear.cgColor
+            needsDisplay = true
+        }
         CATransaction.commit()
     }
 
@@ -181,13 +250,18 @@ final class AnimatedPillButton: NSButton {
             layer.add(bAnim, forKey: "notchcat.scale")
         }
 
-        let bgAnim = CABasicAnimation(keyPath: "backgroundColor")
-        bgAnim.fromValue = currentBg
-        bgAnim.toValue = bg
-        bgAnim.duration = spring ? 0.16 : duration
-        bgAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        layer.backgroundColor = bg
-        layer.add(bgAnim, forKey: "notchcat.bg")
+        if pixelStyle == .none {
+            let bgAnim = CABasicAnimation(keyPath: "backgroundColor")
+            bgAnim.fromValue = currentBg
+            bgAnim.toValue = bg
+            bgAnim.duration = spring ? 0.16 : duration
+            bgAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.backgroundColor = bg
+            layer.add(bgAnim, forKey: "notchcat.bg")
+        } else {
+            layer.backgroundColor = NSColor.clear.cgColor
+            needsDisplay = true
+        }
     }
 }
 
