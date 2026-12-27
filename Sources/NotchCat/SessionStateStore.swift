@@ -96,9 +96,12 @@ final class SessionStateStore {
             if let convId, activeConversationId == nil {
                 activeConversationId = convId
             }
-            if let toolCall = json["toolCall"] as? [String: Any],
-               let name = toolCall["name"] as? String, !name.isEmpty {
-                lastTool = name
+            if let name = Self.extractToolName(from: json) {
+                // Avoid letting internal housekeeping tools overwrite a meaningful active tool
+                let isHousekeeping = (name == "update_focus" || name == "update_steps")
+                if !isHousekeeping || lastTool == nil {
+                    lastTool = name
+                }
             }
             if turnStartedAt == nil {
                 turnStartedAt = now
@@ -180,6 +183,7 @@ final class SessionStateStore {
             guard let self, self.generation == gen else { return }
             self.state = .idle
             self.activeConversationId = nil
+            self.lastTool = nil
             self.terminalResetWork = nil
             self.emitChange()
         }
@@ -208,6 +212,19 @@ final class SessionStateStore {
 
     private func emitChange() {
         onChange?(snapshot)
+    }
+
+    private static func extractToolName(from json: [String: Any]) -> String? {
+        if let toolCall = json["toolCall"] as? [String: Any],
+           let name = toolCall["name"] as? String, !name.isEmpty {
+            return name
+        }
+        for key in ["toolName", "tool_name", "tool"] {
+            if let name = json[key] as? String, !name.isEmpty {
+                return name
+            }
+        }
+        return nil
     }
 
     private static func detectError(in json: [String: Any]) -> Bool {

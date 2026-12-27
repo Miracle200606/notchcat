@@ -225,12 +225,17 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         stateLabel.textColor = .white
 
         toolLabel.font = PixelFont.ofSize(12)
-        toolLabel.textColor = NSColor(calibratedWhite: 0.74, alpha: 1)
-        toolLabel.lineBreakMode = .byTruncatingMiddle
+        toolLabel.textColor = NSColor(calibratedWhite: 0.78, alpha: 1)
+        toolLabel.lineBreakMode = .byTruncatingTail
         toolLabel.maximumNumberOfLines = 1
+        toolLabel.usesSingleLineMode = true
+        toolLabel.cell?.truncatesLastVisibleLine = true
+        toolLabel.wantsLayer = true
 
         elapsedLabel.font = PixelFont.ofSize(12)
         elapsedLabel.textColor = NSColor(calibratedWhite: 0.52, alpha: 1)
+        elapsedLabel.maximumNumberOfLines = 1
+        elapsedLabel.usesSingleLineMode = true
 
         // Sleek monochrome Apple Music mini-player bar
         musicBar.wantsLayer = true
@@ -854,8 +859,8 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         stateBadge.frame = NSRect(x: 120, y: contentH - 36, width: 88, height: 22)
         stateBadgeDot.frame = NSRect(x: 8, y: 7.5, width: 7, height: 7)
         stateLabel.frame = NSRect(x: 20, y: 3.5, width: 62, height: 15)
-        toolLabel.frame = NSRect(x: 120, y: contentH - 63, width: cardW - 136, height: 17)
-        elapsedLabel.frame = NSRect(x: 120, y: contentH - 83, width: cardW - 136, height: 17)
+        toolLabel.frame = NSRect(x: 120, y: contentH - 63, width: cardW - 134, height: 18)
+        elapsedLabel.frame = NSRect(x: 120, y: contentH - 84, width: cardW - 134, height: 17)
 
         // Middle section: sleek monochrome Apple Music mini-player bar (42pt for crisp 2-line 12pt pixel font)
         let barW = cardW - 32
@@ -1142,7 +1147,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         stateBadgeDot.layer?.backgroundColor = dotColor.cgColor
         stateBadge.layer?.backgroundColor = dotColor.withAlphaComponent(0.18).cgColor
         stateLabel.stringValue = snapshot.state.label
-        toolLabel.stringValue = snapshot.lastTool.map { "工具：\($0)" } ?? "工具：—"
+        updateToolLabel(for: snapshot)
         updateElapsedText()
         refreshPillDotColor()
 
@@ -1222,6 +1227,91 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         } else {
             pillDot.layer?.backgroundColor = dotNSColor(for: store.snapshot.state).cgColor
         }
+    }
+
+    private func updateToolLabel(for snapshot: SessionSnapshot) {
+        let friendlyTool = snapshot.lastTool.map { Self.friendlyToolName($0) }
+        let prefix: String
+        let value: String
+        let prefixColor = NSColor(calibratedWhite: 0.48, alpha: 1)
+        let valueColor: NSColor
+
+        switch snapshot.state {
+        case .idle:
+            prefix = "状态 "
+            value = "待命中 · 随时开工"
+            valueColor = NSColor(calibratedWhite: 0.62, alpha: 1)
+        case .thinking:
+            if let tool = friendlyTool {
+                prefix = "上步 "
+                value = tool
+            } else {
+                prefix = "思考 "
+                value = "梳理思路中..."
+            }
+            valueColor = NSColor(calibratedRed: 0.84, green: 0.78, blue: 1.0, alpha: 1)
+        case .working:
+            prefix = "正在 "
+            value = friendlyTool ?? "执行任务中..."
+            valueColor = NSColor(calibratedWhite: 0.94, alpha: 1)
+        case .done:
+            prefix = "完成 "
+            value = friendlyTool ?? "本轮任务已结束"
+            valueColor = NSColor(calibratedRed: 0.64, green: 0.96, blue: 0.78, alpha: 1)
+        case .error:
+            prefix = "异常 "
+            value = friendlyTool ?? "执行中断"
+            valueColor = NSColor(calibratedRed: 1.0, green: 0.62, blue: 0.64, alpha: 1)
+        }
+
+        let combined = prefix + value
+        let font = PixelFont.ofSize(12)
+        let attr = NSMutableAttributedString(string: combined, attributes: [.font: font, .foregroundColor: valueColor])
+        attr.addAttribute(.foregroundColor, value: prefixColor, range: NSRange(location: 0, length: (prefix as NSString).length))
+
+        let changed = toolLabel.attributedStringValue.string != combined
+        if changed && isExpanded && !cardContent.isHidden {
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = 0.14
+            toolLabel.layer?.add(fade, forKey: "notchcat.tool.fade")
+        }
+        toolLabel.attributedStringValue = attr
+    }
+
+    private static func friendlyToolName(_ raw: String) -> String {
+        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let colon = name.lastIndex(of: ":") {
+            let after = String(name[name.index(after: colon)...])
+            if !after.isEmpty { name = after }
+        }
+        let known: [String: String] = [
+            "read_file": "阅读文件",
+            "edit_file": "编辑代码",
+            "write_file": "写入文件",
+            "run_command": "执行命令",
+            "search_web": "搜索网页",
+            "manage_task": "查看后台任务",
+            "invoke_subagent": "调用子代理",
+            "define_subagent": "创建子代理",
+            "manage_subagents": "管理子代理",
+            "ask_question": "等待确认",
+            "call_mcp_tool": "调用 MCP",
+            "list_resources": "列出资源",
+            "read_resource": "读取资源",
+            "run_workflow": "运行工作流",
+            "update_focus": "更新进度",
+            "update_steps": "更新步骤",
+            "ctx_search": "检索代码",
+            "ctx_execute": "运行分析",
+        ]
+        if let mapped = known[name] {
+            return mapped
+        }
+        let cleaned = name
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+        return cleaned
     }
 
     private func dotNSColor(for state: CatSessionState) -> NSColor {
