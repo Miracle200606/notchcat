@@ -3,6 +3,7 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = SessionStateStore()
     private var socketServer: SocketServer?
+    private var updateManager: UpdateManager?
     private var panelController: NotchCatPanelController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -14,11 +15,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         self.socketServer = server
-        self.panelController = NotchCatPanelController(store: store)
+
+        let updater = UpdateManager()
+        self.updateManager = updater
+        self.panelController = NotchCatPanelController(store: store, updateManager: updater)
+
+        DispatchQueue.main.async { [weak self] in
+            self?.updateManager?.notifyMainRunLoopReady()
+            self?.updateManager?.start()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         panelController?.shutdown()
+        updateManager?.prepareForTermination()
         store.shutdown()
         socketServer?.stop()
     }

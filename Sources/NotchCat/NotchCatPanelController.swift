@@ -26,9 +26,10 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private static let pillBottomRadius: CGFloat = 11
     private static let cardBottomRadius: CGFloat = 22
     private static let cardTotalWidth: CGFloat = 312
-    private static let cardDropBelowBar: CGFloat = 184
+    private static let baseCardDropBelowBar: CGFloat = 184
+    private static let expandedUpdateCardDropBelowBar: CGFloat = 222
     private static let panelWidth: CGFloat = 372
-    private static let panelHeight: CGFloat = 244
+    private static let panelHeight: CGFloat = 282
     private static let hoverLeaveDelay: TimeInterval = 0.90 // grace delay before folding back
     private static let doneAutoHoldDelay: TimeInterval = 4.80 // hold auto-expanded done card for quick click
 
@@ -37,6 +38,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private static let catRestingScale: CGFloat = 0.375 // 1.5 / 4.0 -> exact 3×3 Retina px per art pixel!
 
     private let store: SessionStateStore
+    private let updateManager: UpdateManager
     private let sounds = SoundManager()
     private let music = AppleMusicController()
     private let panel: NotchPanel
@@ -62,9 +64,13 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private let musicPrevButton = AnimatedPillButton(title: "", target: nil, action: nil)
     private let musicPlayPauseButton = AnimatedPillButton(title: "", target: nil, action: nil)
     private let musicNextButton = AnimatedPillButton(title: "", target: nil, action: nil)
+    private let updateBannerView = UpdateBannerView()
     private let openButton = AnimatedPillButton(title: "打开 Antigravity", target: nil, action: nil)
     private let quitButton = AnimatedPillButton(title: "退出", target: nil, action: nil)
     private var lastMusicPlayingState: Bool?
+    private var isUpdateBannerVisible = false
+    private var updateAutoCloseWork: DispatchWorkItem?
+    private var suppressNextMenuCloseCollapse = false
 
     private let contextMenu = NSMenu()
     private let menuHeaderItem = NSMenuItem.sectionHeader(title: "NotchCat")
@@ -79,6 +85,10 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private let volumeSlider = NSSlider(value: 70, minValue: 0, maxValue: 100, target: nil, action: nil)
     private let volumeIconButton = NSButton(title: "", target: nil, action: nil)
     private let volumeValueLabel = NSTextField(labelWithString: "70%")
+    private let updateMainMenuItem = NSMenuItem(title: "检查更新…", action: nil, keyEquivalent: "")
+    private let updateSkipMenuItem = NSMenuItem(title: "跳过此版本", action: nil, keyEquivalent: "")
+    private let updateNotesMenuItem = NSMenuItem(title: "在 GitHub 查看更新说明", action: nil, keyEquivalent: "")
+    private let autoUpdateMenuItem = NSMenuItem(title: "自动检测更新", action: nil, keyEquivalent: "")
     private var lastAppliedState: CatSessionState?
     private var musicPhase: Double = 0
     private var musicSwayIntensity: CGFloat = 0
@@ -131,8 +141,9 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private var islandRightEdgeLocalX: CGFloat = 0
     private var notchLeftLocalX: CGFloat = 0
 
-    init(store: SessionStateStore) {
+    init(store: SessionStateStore, updateManager: UpdateManager) {
         self.store = store
+        self.updateManager = updateManager
         self.panel = NotchPanel(
             contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: Self.panelHeight),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -148,12 +159,22 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         setupNotifications()
         apply(snapshot: store.snapshot)
         apply(musicInfo: music.info)
+        apply(updateState: updateManager.state, previousState: nil)
 
         store.onChange = { [weak self] snap in
             self?.apply(snapshot: snap)
         }
         music.onChange = { [weak self] info in
             self?.apply(musicInfo: info)
+        }
+        var lastUpdateState: UpdateState = updateManager.state
+        updateManager.onStateChange = { [weak self] newState in
+            let prev = lastUpdateState
+            lastUpdateState = newState
+            self?.apply(updateState: newState, previousState: prev)
+        }
+        updateManager.onBeforeTerminate = { [weak self] in
+            self?.contextMenu.cancelTrackingWithoutAnimation()
         }
         startFrameTimer()
     }
@@ -308,6 +329,19 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         musicBar.addSubview(musicPrevButton)
         musicBar.addSubview(musicPlayPauseButton)
         musicBar.addSubview(musicNextButton)
+
+        updateBannerView.isHidden = true
+        updateBannerView.onPrimaryAction = { [weak self] in
+            self?.handleUpdateBannerPrimary()
+        }
+        updateBannerView.onSecondaryAction = { [weak self] in
+            self?.updateManager.openReleasePage()
+        }
+        updateBannerView.onDismiss = { [weak self] in
+            self?.updateManager.dismissBannerForSession()
+        }
+        cardContent.addSubview(updateBannerView)
+
         cardContent.addSubview(openButton)
         cardContent.addSubview(quitButton)
 
@@ -432,6 +466,32 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         contextMenu.addItem(volumeItem)
         contextMenu.addItem(NSMenuItem.separator())
 
+        // Update section
+        let updateHeader = NSMenuItem.sectionHeader(title: "更新")
+        contextMenu.addItem(updateHeader)
+
+        updateMainMenuItem.target = self
+        updateMainMenuItem.action = #selector(handleUpdateMenuPrimary)
+        contextMenu.addItem(updateMainMenuItem)
+
+        updateSkipMenuItem.target = self
+        updateSkipMenuItem.action = #selector(skipUpdateVersion)
+        updateSkipMenuItem.image = menuSymbol("forward.end")
+        updateSkipMenuItem.isHidden = true
+        contextMenu.addItem(updateSkipMenuItem)
+
+        updateNotesMenuItem.target = self
+        updateNotesMenuItem.action = #selector(openUpdateReleaseNotes)
+        updateNotesMenuItem.image = menuSymbol("safari")
+        updateNotesMenuItem.isHidden = true
+        contextMenu.addItem(updateNotesMenuItem)
+
+        autoUpdateMenuItem.target = self
+        autoUpdateMenuItem.action = #selector(toggleAutoUpdate)
+        autoUpdateMenuItem.image = menuSymbol("arrow.triangle.2.circlepath")
+        contextMenu.addItem(autoUpdateMenuItem)
+        contextMenu.addItem(NSMenuItem.separator())
+
         // Quit
         let quitItem = makeMenuItem(title: "退出 NotchCat", symbol: "power", action: #selector(quitApp), keyEquivalent: "q")
         contextMenu.addItem(quitItem)
@@ -496,11 +556,15 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         isMenuOpen = true
         hoverCloseWork?.cancel(); hoverCloseWork = nil
         autoCloseWork?.cancel(); autoCloseWork = nil
+        updateAutoCloseWork?.cancel(); updateAutoCloseWork = nil
         refreshMenuState()
     }
 
     func menuDidClose(_ menu: NSMenu) {
         isMenuOpen = false
+        let suppress = suppressNextMenuCloseCollapse
+        suppressNextMenuCloseCollapse = false
+        guard !suppress else { return }
         // Re-evaluate hover state gently after menu closes so card only folds if pointer actually left
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isExpanded, !self.isMenuOpen else { return }
@@ -541,6 +605,68 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         volumeSlider.doubleValue = Double(effectiveVol)
         volumeValueLabel.stringValue = "\(effectiveVol)%"
         volumeIconButton.image = menuSymbol(volumeSymbolName(for: effectiveVol))
+
+        refreshUpdateMenuState()
+    }
+
+    private func refreshUpdateMenuState() {
+        updateSkipMenuItem.isHidden = true
+        updateNotesMenuItem.isHidden = true
+
+        switch updateManager.state {
+        case .idle:
+            updateMainMenuItem.title = "检查更新…"
+            updateMainMenuItem.image = menuSymbol("arrow.triangle.2.circlepath")
+            updateMainMenuItem.isEnabled = true
+        case .checking:
+            updateMainMenuItem.title = "正在检查更新…"
+            updateMainMenuItem.image = menuSymbol("arrow.triangle.2.circlepath")
+            updateMainMenuItem.isEnabled = false
+        case .upToDate(let v):
+            updateMainMenuItem.title = "已是最新版本 (v\(v))"
+            updateMainMenuItem.image = menuSymbol("checkmark.circle")
+            updateMainMenuItem.isEnabled = false
+        case .available(let m, _):
+            updateMainMenuItem.title = "一键更新至 \(m.tag)"
+            updateMainMenuItem.image = menuSymbol("arrow.down.circle.fill")
+            updateMainMenuItem.isEnabled = true
+            updateSkipMenuItem.title = "跳过 \(m.tag)"
+            updateSkipMenuItem.isHidden = false
+            updateNotesMenuItem.isHidden = false
+        case .downloading(let m, let progress):
+            let pct = Int((progress * 100.0).rounded())
+            updateMainMenuItem.title = "正在下载 \(m.tag) (\(pct)%) · 取消"
+            updateMainMenuItem.image = menuSymbol("xmark.circle")
+            updateMainMenuItem.isEnabled = true
+        case .verifying(let m):
+            updateMainMenuItem.title = "正在校验 \(m.tag)…"
+            updateMainMenuItem.image = menuSymbol("checkmark.shield")
+            updateMainMenuItem.isEnabled = false
+        case .installing(let m):
+            updateMainMenuItem.title = "正在准备重启至 \(m.tag)…"
+            updateMainMenuItem.image = menuSymbol("arrow.clockwise.circle")
+            updateMainMenuItem.isEnabled = false
+        case .manualRequired:
+            updateMainMenuItem.title = "前往 GitHub 手动下载…"
+            updateMainMenuItem.image = menuSymbol("arrow.up.right.square")
+            updateMainMenuItem.isEnabled = true
+        case .failed(_, let m):
+            updateMainMenuItem.title = "更新失败 · 重试检查"
+            updateMainMenuItem.image = menuSymbol("exclamationmark.circle")
+            updateMainMenuItem.isEnabled = true
+            updateNotesMenuItem.isHidden = (m == nil)
+        }
+
+        let autoOn = updateManager.isAutoCheckEnabled
+        autoUpdateMenuItem.state = autoOn ? .on : .off
+        if case .installing = updateManager.state {
+            autoUpdateMenuItem.isEnabled = false
+        } else {
+            autoUpdateMenuItem.isEnabled = true
+        }
+        autoUpdateMenuItem.toolTip = autoOn
+            ? "默认开启，每 24 小时检测一次 GitHub Release"
+            : "已关闭，无后台联网；仅在手动点击检查更新时联网"
     }
 
     private func volumeSymbolName(for percent: Int) -> String {
@@ -718,11 +844,16 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         return NSRect(x: left, y: bottom, width: right - left, height: barHeight)
     }
 
+    private var currentCardDropBelowBar: CGFloat {
+        isUpdateBannerVisible ? Self.expandedUpdateCardDropBelowBar : Self.baseCardDropBelowBar
+    }
+
     private func currentExpandedRect() -> NSRect {
         let right = islandRightEdgeLocalX
         let left = right - Self.cardTotalWidth
-        let bottom = Self.panelHeight - barHeight - Self.cardDropBelowBar
-        return NSRect(x: left, y: bottom, width: right - left, height: barHeight + Self.cardDropBelowBar)
+        let drop = currentCardDropBelowBar
+        let bottom = Self.panelHeight - barHeight - drop
+        return NSRect(x: left, y: bottom, width: right - left, height: barHeight + drop)
     }
 
     private func updateGeometry(widthRaw: CGFloat, dropRaw: CGFloat) {
@@ -761,8 +892,9 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         let restingHeadX = ((r0.minX + Self.wingWidth * 0.44) * 2.0).rounded() / 2.0
         let barCenterY = Self.panelHeight - barHeight / 2.0
 
+        let contentH = currentCardDropBelowBar
         let expandedHeadX = r1.minX + 16.0 + 44.0
-        let expandedHeadY = r1.minY + 178.0 - 34.0
+        let expandedHeadY = r1.minY + contentH - 40.0
 
         let headX = restingHeadX + (expandedHeadX - restingHeadX) * wt
         let headY = barCenterY + (expandedHeadY - barCenterY) * dtShape
@@ -843,9 +975,8 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         pillDot.alphaValue = dotAlpha
         pillDot.isHidden = dotAlpha < 0.02
 
-        // Expanded card content (status + Apple Music mini-player + action buttons) clipped cleanly to island mask.
+        // Expanded card content (status + Apple Music mini-player + optional update banner + action buttons) clipped cleanly to island mask.
         let cardW = r1.width
-        let contentH = Self.cardDropBelowBar
         let contentPhase = max(0, min(1, (dt - 0.12) / 0.88))
         let eased = 1.0 - pow(1.0 - contentPhase, 3.0)
         let slideY = (1.0 - eased) * 20.0
@@ -867,7 +998,8 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         let musicPhaseIn = max(0, min(1, (dt - 0.22) / 0.72))
         let musicEase = 1.0 - pow(1.0 - musicPhaseIn, 3.0)
         let musicShiftY = (1.0 - musicEase) * 8.0
-        setFrameIfNeeded(musicBar, NSRect(x: 16, y: 48 + musicShiftY, width: barW, height: 42))
+        let musicBarY: CGFloat = isUpdateBannerVisible ? 86 : 48
+        setFrameIfNeeded(musicBar, NSRect(x: 16, y: musicBarY + musicShiftY, width: barW, height: 42))
         musicBar.alphaValue = musicEase
         setFrameIfNeeded(musicArtworkView, NSRect(x: 6, y: 6, width: 30, height: 30))
         setFrameIfNeeded(musicArtworkIcon, NSRect(x: 5, y: 5, width: 20, height: 20))
@@ -876,6 +1008,13 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         setFrameIfNeeded(musicPrevButton, NSRect(x: barW - 84, y: 9, width: 24, height: 24))
         setFrameIfNeeded(musicPlayPauseButton, NSRect(x: barW - 58, y: 8, width: 26, height: 26))
         setFrameIfNeeded(musicNextButton, NSRect(x: barW - 30, y: 9, width: 24, height: 24))
+
+        // Optional update banner tucked cleanly between music bar and action buttons
+        updateBannerView.isHidden = !isUpdateBannerVisible
+        if isUpdateBannerVisible {
+            setFrameIfNeeded(updateBannerView, NSRect(x: 16, y: 48 + musicShiftY, width: barW, height: 30))
+            updateBannerView.alphaValue = musicEase
+        }
 
         // Bottom section: primary actions (subtle staggered cascade behind music bar!)
         let btnPhaseIn = max(0, min(1, (dt - 0.30) / 0.68))
@@ -899,6 +1038,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         hoverOpenWork?.cancel(); hoverOpenWork = nil
         hoverCloseWork?.cancel(); hoverCloseWork = nil
         autoCloseWork?.cancel(); autoCloseWork = nil
+        updateAutoCloseWork?.cancel(); updateAutoCloseWork = nil
         if !screenAsleep && !silent {
             sounds.play(expand ? .open : .close)
         }
@@ -941,6 +1081,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             musicPlayPauseButton.resetVisualState()
             musicNextButton.resetVisualState()
             musicArtworkView.resetVisualState()
+            updateBannerView.resetVisualState()
         }
     }
 
@@ -1017,6 +1158,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         hoverOpenWork?.cancel(); hoverOpenWork = nil
         hoverCloseWork?.cancel(); hoverCloseWork = nil
         autoCloseWork?.cancel(); autoCloseWork = nil
+        updateAutoCloseWork?.cancel(); updateAutoCloseWork = nil
     }
 
     private func tick() {
@@ -1115,8 +1257,9 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         hoverOpenWork?.cancel(); hoverOpenWork = nil
         hoverCloseWork?.cancel(); hoverCloseWork = nil
         if inside {
-            // User moved onto the card (including auto-expanded done card): cancel any auto-close timer
+            // User moved onto the card (including auto-expanded card): cancel any auto-close timers
             autoCloseWork?.cancel(); autoCloseWork = nil
+            updateAutoCloseWork?.cancel(); updateAutoCloseWork = nil
             guard !isExpanded else { return }
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.pointerInside, !self.isExpanded else { return }
@@ -1371,6 +1514,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             musicPlayPauseButton.setHovered(false)
             musicNextButton.setHovered(false)
             musicArtworkView.setHovered(false)
+            updateBannerView.updateHover(pointInPanel: .zero, active: false)
             return
         }
         let ptInPanel = NSPoint(x: mouseScreen.x - panel.frame.origin.x, y: mouseScreen.y - panel.frame.origin.y)
@@ -1380,15 +1524,19 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         musicPlayPauseButton.setHovered(musicPlayPauseButton.bounds.contains(musicPlayPauseButton.convert(ptInPanel, from: nil)))
         musicNextButton.setHovered(musicNextButton.bounds.contains(musicNextButton.convert(ptInPanel, from: nil)))
         musicArtworkView.setHovered(musicArtworkView.bounds.contains(musicArtworkView.convert(ptInPanel, from: nil)))
+        updateBannerView.updateHover(pointInPanel: ptInPanel, active: isUpdateBannerVisible)
     }
 
     func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
         let pt = event.locationInWindow
-        let interactiveViews: [NSView] = [
+        var interactiveViews: [NSView] = [
             openButton, quitButton,
             musicPrevButton, musicPlayPauseButton, musicNextButton,
             musicArtworkView
         ]
+        if isUpdateBannerVisible {
+            interactiveViews.append(contentsOf: updateBannerView.interactiveButtons)
+        }
         for v in interactiveViews where !v.isHidden && !cardContent.isHidden {
             let local = v.convert(pt, from: nil)
             if v.bounds.contains(local) {
@@ -1507,5 +1655,135 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
 
     @objc private func quitApp() {
         NSApp.terminate(nil)
+    }
+
+    // MARK: - Update UI Integration & Menu Actions
+
+    private func shouldShowUpdateBanner(for state: UpdateState) -> Bool {
+        switch state {
+        case .idle, .checking(manual: false):
+            return false
+        case .available(_, let dismissed):
+            return !dismissed
+        case .checking(manual: true), .upToDate, .downloading, .verifying, .installing, .manualRequired, .failed:
+            return true
+        }
+    }
+
+    private func apply(updateState: UpdateState, previousState: UpdateState?) {
+        let showBanner = shouldShowUpdateBanner(for: updateState)
+        let visibilityChanged = (showBanner != isUpdateBannerVisible)
+        isUpdateBannerVisible = showBanner
+
+        var relocateNote: String? = nil
+        if case .available = updateState,
+           case .relocateToApplications(let appsURL) = updateManager.currentInstallTargetDecision() {
+            relocateNote = FileManager.default.fileExists(atPath: appsURL.path) ? "将覆盖应用程序目录" : "将安装至应用程序目录"
+        }
+        updateBannerView.apply(state: updateState, relocateNote: relocateNote)
+        refreshUpdateMenuState()
+
+        if visibilityChanged && (isExpanded || animActive) {
+            updateGeometry(widthRaw: widthVal, dropRaw: dropVal)
+        }
+
+        // Only expand gently for user-initiated outcomes, background install failures, or rollback notices.
+        // Background discovery (.checking(manual: false) -> .available) NEVER auto-expands!
+        switch updateState {
+        case .checking(manual: true):
+            presentUpdateFeedback(autoCloseAfter: nil)
+        case .upToDate:
+            presentUpdateFeedback(autoCloseAfter: UpdateManager.upToDateDisplaySeconds)
+        case .available(_, let dismissed) where !dismissed:
+            if case .checking(manual: true) = previousState {
+                presentUpdateFeedback(autoCloseAfter: nil)
+            }
+        case .manualRequired:
+            if case .checking(manual: true) = previousState {
+                presentUpdateFeedback(autoCloseAfter: nil)
+            }
+        case .failed:
+            presentUpdateFeedback(autoCloseAfter: nil)
+        default:
+            break
+        }
+    }
+
+    private func presentUpdateFeedback(autoCloseAfter: TimeInterval?) {
+        guard !screenAsleep else { return }
+        hoverCloseWork?.cancel(); hoverCloseWork = nil
+        updateAutoCloseWork?.cancel(); updateAutoCloseWork = nil
+        pointerInside = false
+        if !isExpanded {
+            setExpanded(true, silent: true)
+        } else {
+            updateGeometry(widthRaw: widthVal, dropRaw: dropVal)
+        }
+        if let delay = autoCloseAfter {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.pointerInside, !self.isMenuOpen, self.isExpanded else { return }
+                self.setExpanded(false, silent: true)
+            }
+            updateAutoCloseWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func handleUpdateBannerPrimary() {
+        switch updateManager.state {
+        case .available:
+            updateManager.startInstall()
+        case .downloading, .verifying:
+            updateManager.cancelActiveOperation()
+        case .manualRequired:
+            updateManager.openReleasePage()
+        case .failed(_, let manifest):
+            if manifest != nil {
+                updateManager.startInstall()
+            } else {
+                updateManager.checkForUpdates(manual: true)
+            }
+        default:
+            break
+        }
+    }
+
+    @objc private func handleUpdateMenuPrimary() {
+        switch updateManager.state {
+        case .idle:
+            suppressNextMenuCloseCollapse = true
+            updateManager.checkForUpdates(manual: true)
+        case .available:
+            suppressNextMenuCloseCollapse = true
+            presentUpdateFeedback(autoCloseAfter: nil)
+            updateManager.startInstall()
+        case .downloading:
+            updateManager.cancelActiveOperation()
+        case .manualRequired:
+            updateManager.openReleasePage()
+        case .failed(_, let manifest):
+            suppressNextMenuCloseCollapse = true
+            if manifest != nil {
+                presentUpdateFeedback(autoCloseAfter: nil)
+                updateManager.startInstall()
+            } else {
+                updateManager.checkForUpdates(manual: true)
+            }
+        default:
+            break
+        }
+    }
+
+    @objc private func skipUpdateVersion() {
+        updateManager.skipAvailableVersion()
+    }
+
+    @objc private func openUpdateReleaseNotes() {
+        updateManager.openReleasePage()
+    }
+
+    @objc private func toggleAutoUpdate() {
+        updateManager.isAutoCheckEnabled.toggle()
+        refreshUpdateMenuState()
     }
 }
