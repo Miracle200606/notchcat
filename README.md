@@ -19,9 +19,13 @@
 - **原创轻巧音效系统**
   - 内置 7 个原创 48 kHz 立体声 WAV 音效（暖卡林巴/木琴 + 轻柔泡泡滑音 + 摸猫呼噜颤音，由 [scripts/generate-sounds.py](scripts/generate-sounds.py) 纯代码生成，MIT 开源零版权依赖）。
   - 收起态后台状态切换保持静默不打扰其他应用，右键菜单一键开关音效（状态持久化）。
-- **极致轻量与隐私边界**
-  - 无 Electron、无 Xcode 工程依赖，仅用 `CommandLineTools` 编译，二进制仅几百 KB。
-  - Hook 仅注册 `PreInvocation`、`PostToolUse`、`PostInvocation`、`Stop`（不注册 `PreToolUse`，绝不拦截审批）；仅监听 `0700`/`0600` 私有 Unix Domain Socket，无联网、无遥测、不落盘日志。
+- **自动检测与一键更新（可一键关闭后台联网）**
+  - 默认开启每 `24 h` 后台版本检测（首次启动自带 24 h 宽限期），通过 GitHub Release 固定签名清单 `update-v1.json` 绕过 API 限流，收起态静默不打扰；发现新版本后在展开卡片内与右键菜单温和提示。
+  - 点击「一键更新」即自动完成流式下载、`CryptoKit` Ed25519 + SHA-256 验签、解压预检、APFS 单步原子交换与自动重启（新版启动异常自动回滚旧版），完整保留小猫品种、音效音量及默认 `/Applications/NotchCat.app` 下的 Antigravity Hook。
+  - 右键菜单「更新 → 自动检测更新」可随时关闭；关闭后立即取消在途任务与定时调度，恢复零后台联网状态（仅在手动点「检查更新…」时发起单次请求）。
+- **轻量构建与隐私边界**
+  - 无 Electron、无 Xcode 工程依赖，仅用 `CommandLineTools` 编译，核心二进制仅几百 KB。
+  - Hook 仅注册 `PreInvocation`、`PostToolUse`、`PostInvocation`、`Stop`（不注册 `PreToolUse`，绝不拦截审批）；仅监听 `0700`/`0600` 私有 Unix Domain Socket；无遥测、不上传会话数据、不落盘日志；默认开启 GitHub Release 版本检测，右键菜单一键关闭后即无后台联网。
 
 ## 构建与安装
 
@@ -33,7 +37,7 @@ chmod +x scripts/*.sh
 open -a /Applications/NotchCat.app
 ```
 
-> 首次在展开卡片中点击 Apple Music 播放控制按钮时，macOS 会弹出一次「允许 NotchCat 控制音乐」自动化权限提示，点允许即可。
+> 首次在展开卡片中点击 Apple Music 播放控制按钮时，macOS 会弹出一次「允许 NotchCat 控制音乐」自动化权限提示，点允许即可。由于当前开源包采用本地 ad-hoc 签名，覆盖升级到新版本后 macOS 15+ 可能会使旧版自动化授权静默失效，届时在「系统设置 → 隐私与安全性 → 自动化」中重新勾选 NotchCat 即可。
 
 ## 接入 / 卸载 Antigravity Hook
 
