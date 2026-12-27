@@ -3,6 +3,7 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = SessionStateStore()
     private var socketServer: SocketServer?
+    private var codexWatcher: CodexRolloutWatcher?
     private var updateManager: UpdateManager?
     private var panelController: NotchCatPanelController?
 
@@ -16,6 +17,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         self.socketServer = server
 
+        // Zero-config live Codex / ChatGPT tracking via ~/.codex/sessions rollout JSONL.
+        // Works immediately without /hooks approval or restarting ChatGPT / Codex.
+        let watcher = CodexRolloutWatcher { [weak self] data, eventDate in
+            self?.store.handlePayload(data, now: eventDate)
+        }
+        watcher.start()
+        self.codexWatcher = watcher
+
         let updater = UpdateManager()
         self.updateManager = updater
         self.panelController = NotchCatPanelController(store: store, updateManager: updater)
@@ -27,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        codexWatcher?.stop()
         socketServer?.stop()
         panelController?.shutdown()
         updateManager?.prepareForTermination()

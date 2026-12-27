@@ -37,10 +37,16 @@ final class PixelContextMenu: NSObject {
     var onDidClose: (() -> Void)?
     var submenuEntriesProvider: (() -> [PixelMenuEntry])?
 
+    private static let panelPad: CGFloat = 14
+
     private var mainPanel: MenuPanel?
     private var subPanel: MenuPanel?
     private var mainView: PixelMenuContentView?
     private var subView: PixelMenuContentView?
+    private var mainPivot: CGPoint = .zero
+    private var subPivot: CGPoint = .zero
+    private var submenuOpenedLeft = false
+    private var closingPanels: [MenuPanel] = []
 
     private var outsideClickMonitor: Any?
     private var localClickMonitor: Any?
@@ -58,6 +64,14 @@ final class PixelContextMenu: NSObject {
         override var canBecomeMain: Bool { false }
     }
 
+    private var mainContentScreenRect: NSRect? {
+        mainPanel?.frame.insetBy(dx: Self.panelPad, dy: Self.panelPad)
+    }
+
+    private var subContentScreenRect: NSRect? {
+        subPanel?.frame.insetBy(dx: Self.panelPad, dy: Self.panelPad)
+    }
+
     func show(entries: [PixelMenuEntry], at screenPoint: NSPoint) {
         dismiss(animated: false)
         openGeneration &+= 1
@@ -69,59 +83,89 @@ final class PixelContextMenu: NSObject {
             width: width,
             isSubmenu: false
         )
-        content.onDismiss = { [weak self] in self?.dismiss(animated: false) }
+        content.onDismiss = { [weak self] in self?.dismiss(animated: true) }
         content.onHoverSubmenuTrigger = { [weak self] rectInView in
             self?.showSubmenuIfNeeded(triggerRect: rectInView)
         }
         content.onHoverNonSubmenu = { [weak self] in
-            self?.hideSubmenu()
+            self?.hideSubmenu(animated: true)
         }
 
         let size = content.preferredSize
-        let origin = clampedOrigin(preferredTopLeft: screenPoint, size: size)
-        let panel = makePanel(frame: NSRect(origin: origin, size: size), content: content)
+        let contentOrigin = clampedOrigin(preferredTopLeft: screenPoint, size: size, allowAboveVisibleTop: true)
+        let panelFrame = NSRect(origin: contentOrigin, size: size).insetBy(dx: -Self.panelPad, dy: -Self.panelPad)
+        let panel = makePanel(frame: panelFrame, content: content)
+
+        // Pivot directly at the exact right-click cursor point in content-local coords
+        // (leaving AppKit's layer.anchorPoint untouched at (0, 0) so layout never resets it).
+        let pivot = CGPoint(
+            x: max(0.0, min(size.width, screenPoint.x - contentOrigin.x)),
+            y: max(0.0, min(size.height, screenPoint.y - contentOrigin.y))
+        )
+        self.mainPivot = pivot
 
         self.mainView = content
         self.mainPanel = panel
         self.anchorPoint = screenPoint
         self.isOpen = true
 
-        panel.alphaValue = 0.0
+        panel.displayIfNeeded()
         panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.10
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1.0
-        }
+        animateIn(content: content, pivot: pivot, offsetX: 0, offsetY: 0, isSubmenu: false)
 
         installMonitors()
     }
 
     func updateEntries(_ entries: [PixelMenuEntry]) {
-        guard isOpen, let panel = mainPanel, let content = mainView else { return }
+        guard isOpen, let panel = mainPanel, let content = mainView, let oldContentRect = mainContentScreenRect else { return }
         content.updateEntries(entries)
         let newSize = content.preferredSize
-        let topLeft = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
-        let origin = clampedOrigin(preferredTopLeft: topLeft, size: newSize)
-        panel.setFrame(NSRect(origin: origin, size: newSize), display: true)
+        let topLeft = NSPoint(x: oldContentRect.minX, y: oldContentRect.maxY)
+        let newContentOrigin = clampedOrigin(preferredTopLeft: topLeft, size: newSize, allowAboveVisibleTop: true)
+        let newPanelFrame = NSRect(origin: newContentOrigin, size: newSize).insetBy(dx: -Self.panelPad, dy: -Self.panelPad)
+        let updatedPivot = CGPoint(
+            x: max(0.0, min(newSize.width, anchorPoint.x - newContentOrigin.x)),
+            y: max(0.0, min(newSize.height, anchorPoint.y - newContentOrigin.y))
+        )
+        mainPivot = updatedPivot
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        panel.setFrame(newPanelFrame, display: true)
+        if let containerLayer = panel.contentView?.layer {
+            containerLayer.frame = NSRect(origin: .zero, size: newPanelFrame.size)
+        }
+        content.frame = NSRect(x: Self.panelPad, y: Self.panelPad, width: newSize.width, height: newSize.height)
+        if let layer = content.layer {
+            layer.shadowPath = CGPath(rect: CGRect(origin: .zero, size: newSize), transform: nil)
+        }
+        CATransaction.commit()
     }
 
-    func dismiss(animated: Bool = false) {
+    func dismiss(animated: Bool = true) {
         guard isOpen || mainPanel != nil else { return }
         removeMonitors()
-        hideSubmenu()
+        hideSubmenu(animated: animated)
 
         let closingPanel = mainPanel
+        let closingView = mainView
+        let pivot = mainPivot
         mainPanel = nil
         mainView = nil
         isOpen = false
 
-        closingPanel?.orderOut(nil)
+        if let closingPanel, let closingView {
+            closingPanel.ignoresMouseEvents = true
+            if animated {
+                animateOut(panel: closingPanel, content: closingView, pivot: pivot, offsetX: 0, offsetY: 0, isSubmenu: false)
+            } else {
+                closingPanel.orderOut(nil)
+            }
+        }
         onDidClose?()
     }
 
     private func showSubmenuIfNeeded(triggerRect: NSRect) {
-        guard let mainPanel, let provider = submenuEntriesProvider else { return }
+        guard let mainContentRect = mainContentScreenRect, let provider = submenuEntriesProvider else { return }
         submenuTriggerFrame = triggerRect
         if subPanel != nil { return }
 
@@ -131,35 +175,51 @@ final class PixelContextMenu: NSObject {
             width: 152,
             isSubmenu: true
         )
-        content.onDismiss = { [weak self] in self?.dismiss(animated: false) }
+        content.onDismiss = { [weak self] in self?.dismiss(animated: true) }
 
         let size = content.preferredSize
-        let triggerScreenY = mainPanel.frame.minY + triggerRect.maxY + 6
-        var subX = mainPanel.frame.maxX - 4
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(mainPanel.frame.origin) }) ?? NSScreen.main
+        let triggerScreenY = mainContentRect.minY + triggerRect.maxY + 6
+        var subX = mainContentRect.maxX - 4
+        var openedLeft = false
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(mainContentRect.origin) }) ?? NSScreen.main
         if let vf = screen?.visibleFrame {
             if subX + size.width > vf.maxX - 6 {
-                subX = mainPanel.frame.minX - size.width + 4
+                subX = mainContentRect.minX - size.width + 4
+                openedLeft = true
             }
             subX = max(vf.minX + 6, min(subX, vf.maxX - size.width - 6))
         }
-        let origin = clampedOrigin(preferredTopLeft: NSPoint(x: subX, y: triggerScreenY), size: size)
-        let panel = makePanel(frame: NSRect(origin: origin, size: size), content: content)
+        let contentOrigin = clampedOrigin(preferredTopLeft: NSPoint(x: subX, y: triggerScreenY), size: size)
+        let panelFrame = NSRect(origin: contentOrigin, size: size).insetBy(dx: -Self.panelPad, dy: -Self.panelPad)
+        let panel = makePanel(frame: panelFrame, content: content)
+        let pivot = CGPoint(x: openedLeft ? size.width : 0.0, y: size.height)
 
+        submenuOpenedLeft = openedLeft
+        subPivot = pivot
         subView = content
         subPanel = panel
-        panel.alphaValue = 0.0
+
+        panel.displayIfNeeded()
         panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.08
-            panel.animator().alphaValue = 1.0
-        }
+        animateIn(content: content, pivot: pivot, offsetX: openedLeft ? 8 : -8, offsetY: 0, isSubmenu: true)
     }
 
-    private func hideSubmenu() {
-        subPanel?.orderOut(nil)
+    private func hideSubmenu(animated: Bool = true) {
+        guard let closingPanel = subPanel, let closingView = subView else {
+            subPanel = nil
+            subView = nil
+            return
+        }
+        let pivot = subPivot
+        let openedLeft = submenuOpenedLeft
         subPanel = nil
         subView = nil
+        closingPanel.ignoresMouseEvents = true
+        if animated {
+            animateOut(panel: closingPanel, content: closingView, pivot: pivot, offsetX: openedLeft ? 6 : -6, offsetY: 0, isSubmenu: true)
+        } else {
+            closingPanel.orderOut(nil)
+        }
     }
 
     private func makePanel(frame: NSRect, content: NSView) -> MenuPanel {
@@ -171,7 +231,8 @@ final class PixelContextMenu: NSObject {
         )
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        // Render shadow directly on content.layer so it scales smoothly with zero AppKit shadow lag.
+        panel.hasShadow = false
         panel.isFloatingPanel = true
         panel.worksWhenModal = true
         panel.animationBehavior = .none
@@ -179,22 +240,163 @@ final class PixelContextMenu: NSObject {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.acceptsMouseMovedEvents = true
         panel.hidesOnDeactivate = false
-        panel.contentView = content
+
+        // Layer-hosting container so Core Animation transforms run smoothly from frame 0.
+        let container = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        let hostLayer = CALayer()
+        hostLayer.frame = container.bounds
+        hostLayer.backgroundColor = NSColor.clear.cgColor
+        container.layer = hostLayer
+        container.wantsLayer = true
+
+        content.wantsLayer = true
+        content.frame = NSRect(x: Self.panelPad, y: Self.panelPad, width: content.frame.width, height: content.frame.height)
+        if let layer = content.layer {
+            layer.shadowColor = NSColor.black.cgColor
+            layer.shadowOpacity = 0.40
+            layer.shadowRadius = 8
+            layer.shadowOffset = CGSize(width: 0, height: -4)
+            layer.shadowPath = CGPath(rect: CGRect(origin: .zero, size: content.frame.size), transform: nil)
+            layer.masksToBounds = false
+        }
+        container.addSubview(content)
+        panel.contentView = container
         return panel
     }
 
-    private func clampedOrigin(preferredTopLeft: NSPoint, size: NSSize) -> NSPoint {
+    /// Scales around `pivot` (in content-local coords) without mutating AppKit's `layer.anchorPoint`.
+    private func makePivotTransform(pivot: CGPoint, scaleX: CGFloat, scaleY: CGFloat, tx: CGFloat, ty: CGFloat) -> CATransform3D {
+        var t = CATransform3DIdentity
+        t = CATransform3DTranslate(t, pivot.x + tx, pivot.y + ty, 0)
+        t = CATransform3DScale(t, scaleX, scaleY, 1.0)
+        t = CATransform3DTranslate(t, -pivot.x, -pivot.y, 0)
+        return t
+    }
+
+    private func animateIn(content: NSView, pivot: CGPoint, offsetX: CGFloat, offsetY: CGFloat, isSubmenu: Bool) {
+        guard let layer = content.layer else { return }
+
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.opacity = 1.0
+            layer.transform = CATransform3DIdentity
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.0
+            fade.toValue = 1.0
+            fade.duration = 0.08
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.add(fade, forKey: "popOpacity")
+            CATransaction.commit()
+            return
+        }
+
+        let startTransform = makePivotTransform(
+            pivot: pivot,
+            scaleX: isSubmenu ? 0.78 : 0.32,
+            scaleY: isSubmenu ? 0.88 : 0.32,
+            tx: offsetX,
+            ty: offsetY
+        )
+
+        let spring = CASpringAnimation(keyPath: "transform")
+        spring.fromValue = NSValue(caTransform3D: startTransform)
+        spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        spring.mass = isSubmenu ? 0.62 : 0.65
+        spring.stiffness = isSubmenu ? 560 : 540
+        spring.damping = isSubmenu ? 27 : 26
+        spring.initialVelocity = isSubmenu ? 1.5 : 2.5
+        spring.duration = spring.settlingDuration
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.0
+        fade.toValue = 1.0
+        fade.duration = isSubmenu ? 0.09 : 0.10
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.opacity = 1.0
+        layer.transform = CATransform3DIdentity
+        layer.add(spring, forKey: "popTransform")
+        layer.add(fade, forKey: "popOpacity")
+        CATransaction.commit()
+    }
+
+    private func animateOut(panel: MenuPanel, content: NSView, pivot: CGPoint, offsetX: CGFloat, offsetY: CGFloat, isSubmenu: Bool) {
+        guard let layer = content.layer else {
+            panel.orderOut(nil)
+            return
+        }
+        closingPanels.append(panel)
+
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let duration: CFTimeInterval = reduceMotion ? 0.08 : (isSubmenu ? 0.10 : 0.13)
+        let currentOpacity = layer.presentation()?.opacity ?? layer.opacity
+        let currentTransform = layer.presentation()?.transform ?? layer.transform
+        let endTransform = makePivotTransform(
+            pivot: pivot,
+            scaleX: isSubmenu ? 0.82 : 0.38,
+            scaleY: isSubmenu ? 0.90 : 0.38,
+            tx: offsetX,
+            ty: offsetY
+        )
+
+        var cleanedUp = false
+        let finish: () -> Void = { [weak self, weak panel] in
+            guard !cleanedUp else { return }
+            cleanedUp = true
+            guard let panel else { return }
+            panel.orderOut(nil)
+            self?.closingPanels.removeAll { $0 === panel }
+        }
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock {
+            DispatchQueue.main.async(execute: finish)
+        }
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = currentOpacity
+        fade.toValue = 0.0
+        fade.duration = duration
+        fade.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
+        layer.add(fade, forKey: "popOpacity")
+
+        if !reduceMotion {
+            let shrink = CABasicAnimation(keyPath: "transform")
+            shrink.fromValue = NSValue(caTransform3D: currentTransform)
+            shrink.toValue = NSValue(caTransform3D: endTransform)
+            shrink.duration = duration
+            shrink.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
+            layer.add(shrink, forKey: "popTransform")
+        }
+
+        CATransaction.setDisableActions(true)
+        layer.opacity = 0.0
+        if !reduceMotion {
+            layer.transform = endTransform
+        }
+        CATransaction.commit()
+
+        // Safety fallback in case Core Animation skips completion on display sleep / space change.
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.06, execute: finish)
+    }
+
+    private func clampedOrigin(preferredTopLeft: NSPoint, size: NSSize, allowAboveVisibleTop: Bool = false) -> NSPoint {
         let screen = NSScreen.screens.first(where: { $0.frame.contains(preferredTopLeft) }) ?? NSScreen.main
         var x = floor(preferredTopLeft.x)
         var y = floor(preferredTopLeft.y - size.height)
-        if let vf = screen?.visibleFrame {
+        if let screen {
+            let vf = screen.visibleFrame
             if x + size.width > vf.maxX - 8 {
                 x = floor(vf.maxX - size.width - 8)
             }
             if x < vf.minX + 8 { x = floor(vf.minX + 8) }
             if y < vf.minY + 8 { y = floor(vf.minY + 8) }
-            if y + size.height > vf.maxY - 4 {
-                y = floor(vf.maxY - size.height - 4)
+            let upperLimit = allowAboveVisibleTop ? (screen.frame.maxY - 2) : (vf.maxY - 4)
+            if y + size.height > upperLimit {
+                y = floor(upperLimit - size.height)
             }
         }
         return NSPoint(x: x, y: y)
@@ -206,21 +408,23 @@ final class PixelContextMenu: NSObject {
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self, self.isOpen, self.openGeneration == gen else { return }
             let pt = NSEvent.mouseLocation
-            let inMain = self.mainPanel?.frame.contains(pt) ?? false
-            let inSub = self.subPanel?.frame.contains(pt) ?? false
+            let inMain = self.mainContentScreenRect?.contains(pt) ?? false
+            let inSub = self.subContentScreenRect?.contains(pt) ?? false
             if !inMain && !inSub {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.isOpen, self.openGeneration == gen else { return }
-                    self.dismiss(animated: false)
+                    self.dismiss(animated: true)
                 }
             }
         }
         // Global monitors only observe other apps; catch clicks on NotchCat's own card/wing locally.
         localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self, self.isOpen else { return event }
-            let isMenuWindow = (event.window != nil && (event.window === self.mainPanel || event.window === self.subPanel))
-            if !isMenuWindow {
-                self.dismiss(animated: false)
+            let pt = NSEvent.mouseLocation
+            let inMain = (event.window === self.mainPanel) && (self.mainContentScreenRect?.contains(pt) ?? false)
+            let inSub = (event.window === self.subPanel) && (self.subContentScreenRect?.contains(pt) ?? false)
+            if !inMain && !inSub {
+                self.dismiss(animated: true)
                 return nil
             }
             return event
@@ -229,12 +433,12 @@ final class PixelContextMenu: NSObject {
             guard let self, self.isOpen, self.openGeneration == gen, event.keyCode == 53 else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isOpen, self.openGeneration == gen else { return }
-                self.dismiss(animated: false)
+                self.dismiss(animated: true)
             }
         }
         localEscapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.isOpen, event.keyCode == 53 else { return event }
-            self.dismiss(animated: false)
+            self.dismiss(animated: true)
             return nil
         }
         // Global mouseMoved so hover highlights always stay crisp even when NotchCat is non-active.
@@ -245,9 +449,9 @@ final class PixelContextMenu: NSObject {
     }
 
     private func updateHoverAtScreenPoint(_ pt: NSPoint) {
-        if let subPanel, let subView {
-            if subPanel.frame.contains(pt) {
-                let local = NSPoint(x: pt.x - subPanel.frame.minX, y: pt.y - subPanel.frame.minY)
+        if let subRect = subContentScreenRect, let subView {
+            if subRect.contains(pt) {
+                let local = NSPoint(x: pt.x - subRect.minX, y: pt.y - subRect.minY)
                 subView.updateHover(localPoint: local)
                 mainView?.keepSubmenuRowHighlighted()
                 return
@@ -255,9 +459,9 @@ final class PixelContextMenu: NSObject {
                 subView.updateHover(localPoint: NSPoint(x: -100, y: -100))
             }
         }
-        if let mainPanel, let mainView {
-            if mainPanel.frame.contains(pt) {
-                let local = NSPoint(x: pt.x - mainPanel.frame.minX, y: pt.y - mainPanel.frame.minY)
+        if let mainRect = mainContentScreenRect, let mainView {
+            if mainRect.contains(pt) {
+                let local = NSPoint(x: pt.x - mainRect.minX, y: pt.y - mainRect.minY)
                 mainView.updateHover(localPoint: local)
             } else {
                 mainView.updateHover(localPoint: NSPoint(x: -100, y: -100))

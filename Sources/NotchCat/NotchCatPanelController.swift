@@ -428,6 +428,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     }
 
     private func buildPixelMenuEntries() -> [PixelMenuEntry] {
+        let snap = store.snapshot
         let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
         let m = music.info
         let musicTitle: String
@@ -441,15 +442,57 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         let effectiveVol = sounds.isEnabled ? Int((sounds.volume * 100.0).rounded()) : 0
         let isMuted = !sounds.isEnabled || sounds.volume <= 0.005
 
+        let sourceStatus: (AgentSource) -> String = { [weak self] src in
+            guard let self else { return "" }
+            let st = self.store.channelState(for: src)
+            if st != .idle { return " · \(st.label)" }
+            return AgentSource.isRunningOnSystem(src) ? " · 运行中" : ""
+        }
+
         var entries: [PixelMenuEntry] = [
-            .header(text: "NotchCat v\(ver) · \(store.snapshot.state.label)", leftIcon: .heart, rightIcon: .leaf),
+            .header(text: "NotchCat v\(ver) · \(snap.activeSource.shortLabel) · \(snap.state.label)", leftIcon: .heart, rightIcon: .leaf),
             .divider,
-            .action(id: "open", title: "打开 Antigravity", icon: .antigravity) { [weak self] in
+            .action(
+                id: "open",
+                title: snap.activeSource.openButtonTitle,
+                icon: .antigravity,
+                enabled: snap.activeSource.resolveAppURL() != nil
+            ) { [weak self] in
                 self?.openAntigravity()
             },
             .action(id: "reset", title: "重置为空闲", icon: .reset) { [weak self] in
                 self?.resetIdle()
             },
+            .divider,
+            .section(title: "助手来源", icon: .star),
+            .action(
+                id: "src_auto",
+                title: "自动切换（优先工作中）",
+                icon: .star,
+                checked: snap.selectionMode == .auto
+            ) { [weak self] in
+                self?.store.setSelectionMode(.auto)
+                self?.refreshMenuState()
+            },
+            .action(
+                id: "src_agy",
+                title: "Antigravity\(sourceStatus(.antigravity))",
+                icon: .antigravity,
+                checked: snap.selectionMode == .manual(.antigravity)
+            ) { [weak self] in
+                self?.store.setSelectionMode(.manual(.antigravity))
+                self?.refreshMenuState()
+            },
+            .action(
+                id: "src_codex",
+                title: "ChatGPT / Codex\(sourceStatus(.codex))",
+                icon: .antigravity,
+                checked: snap.selectionMode == .manual(.codex)
+            ) { [weak self] in
+                self?.store.setSelectionMode(.manual(.codex))
+                self?.refreshMenuState()
+            },
+            .divider,
             .action(
                 id: "breed",
                 title: "小猫品种（\(heroCat.breed.displayName)）",
@@ -552,7 +595,9 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     }
 
     private func refreshMenuState() {
-        openButton.isEnabled = (NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.antigravity") != nil)
+        let src = store.snapshot.activeSource
+        openButton.title = src.openButtonTitle
+        openButton.isEnabled = (src.resolveAppURL() != nil)
         if pixelMenu.isOpen {
             pixelMenu.updateEntries(buildPixelMenuEntries())
         }
@@ -1209,9 +1254,14 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         stateBadgeDot.layer?.backgroundColor = dotColor.cgColor
         stateBadge.layer?.backgroundColor = dotColor.withAlphaComponent(0.18).cgColor
         stateLabel.stringValue = snapshot.state.label
+        openButton.title = snapshot.activeSource.openButtonTitle
+        openButton.isEnabled = (snapshot.activeSource.resolveAppURL() != nil)
         updateToolLabel(for: snapshot)
         updateElapsedText()
         refreshPillDotColor()
+        if pixelMenu.isOpen {
+            pixelMenu.updateEntries(buildPixelMenuEntries())
+        }
 
         if let prevState, prevState != snapshot.state, !screenAsleep {
             if snapshot.state == .done {
@@ -1296,6 +1346,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
     private func updateToolLabel(for snapshot: SessionSnapshot) {
         let friendlyTool = snapshot.lastTool.map { Self.friendlyToolName($0) }
+        let srcTag = snapshot.activeSource.shortLabel
         let prefix: String
         let value: String
         let prefixColor = NSColor(calibratedWhite: 0.48, alpha: 1)
@@ -1303,28 +1354,28 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
         switch snapshot.state {
         case .idle:
-            prefix = "状态 "
+            prefix = "\(srcTag) "
             value = "待命中 · 随时开工"
             valueColor = NSColor(calibratedWhite: 0.62, alpha: 1)
         case .thinking:
             if let tool = friendlyTool {
-                prefix = "上步 "
+                prefix = "\(srcTag) 上步 "
                 value = tool
             } else {
-                prefix = "思考 "
+                prefix = "\(srcTag) 思考 "
                 value = "梳理思路中..."
             }
             valueColor = NSColor(calibratedRed: 0.84, green: 0.78, blue: 1.0, alpha: 1)
         case .working:
-            prefix = "正在 "
+            prefix = "\(srcTag) 正在 "
             value = friendlyTool ?? "执行任务中..."
             valueColor = NSColor(calibratedWhite: 0.94, alpha: 1)
         case .done:
-            prefix = "完成 "
+            prefix = "\(srcTag) 完成 "
             value = friendlyTool ?? "本轮任务已结束"
             valueColor = NSColor(calibratedRed: 0.64, green: 0.96, blue: 0.78, alpha: 1)
         case .error:
-            prefix = "异常 "
+            prefix = "\(srcTag) 异常 "
             value = friendlyTool ?? "执行中断"
             valueColor = NSColor(calibratedRed: 1.0, green: 0.62, blue: 0.64, alpha: 1)
         }
@@ -1369,6 +1420,27 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             "update_steps": "更新步骤",
             "ctx_search": "检索代码",
             "ctx_execute": "运行分析",
+            "Bash": "执行命令",
+            "shell": "执行命令",
+            "exec_command": "执行命令",
+            "terminal": "执行命令",
+            "apply_patch": "编辑代码",
+            "write_patch": "编辑代码",
+            "edit": "编辑代码",
+            "read": "阅读文件",
+            "view_file": "阅读文件",
+            "list_files": "浏览文件",
+            "glob": "浏览文件",
+            "find": "浏览文件",
+            "grep": "检索代码",
+            "rg": "检索代码",
+            "search": "检索代码",
+            "web_search": "搜索网页",
+            "exec": "执行命令",
+            "request_user_input": "等待输入",
+            "request_user_input_async": "等待输入",
+            "wait": "等待中",
+            "等待授权": "等待授权",
         ]
         if let mapped = known[name] {
             return mapped
@@ -1534,7 +1606,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     }
 
     @objc private func openAntigravity() {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.antigravity") else { return }
+        guard let url = store.snapshot.activeSource.resolveAppURL() else { return }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         NSWorkspace.shared.openApplication(at: url, configuration: config, completionHandler: nil)
