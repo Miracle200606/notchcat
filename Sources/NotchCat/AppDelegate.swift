@@ -27,9 +27,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        socketServer?.stop()
         panelController?.shutdown()
         updateManager?.prepareForTermination()
         store.shutdown()
-        socketServer?.stop()
     }
 }

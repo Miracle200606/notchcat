@@ -83,7 +83,12 @@ int main(void) {
                 drain_stdin();
                 break;
             }
-            if (p < 0 && errno == EINTR) continue;
+            if (p < 0) {
+                if (errno == EINTR) continue;
+                free(buf);
+                finish_ok();
+                return 0;
+            }
             break;
         }
         ssize_t n = read(STDIN_FILENO, buf + len, space);

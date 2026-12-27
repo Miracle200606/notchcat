@@ -109,7 +109,6 @@ final class UpdateBannerView: NSView {
             button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.26).cgColor
             button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.35).cgColor
         }
-        button.layer?.backgroundColor = button.baseBgColor
     }
 
     func apply(state: UpdateState, relocateNote: String? = nil) {
@@ -168,21 +167,20 @@ final class UpdateBannerView: NSView {
             styleActionButton(primaryButton, primary: true)
             primaryButton.isHidden = false
             dismissButton.isHidden = false
-        case .failed(let message, let manifest):
+        case .failed(let message, _):
             layer?.backgroundColor = NSColor(calibratedRed: 0.92, green: 0.30, blue: 0.28, alpha: 0.20).cgColor
             setSymbol("exclamationmark.circle.fill", tint: NSColor(calibratedRed: 0.98, green: 0.48, blue: 0.45, alpha: 1))
             messageLabel.stringValue = message
             primaryButton.title = "重试"
             styleActionButton(primaryButton, primary: true)
             primaryButton.isHidden = false
-            if manifest != nil {
-                secondaryButton.title = "发布页"
-                styleActionButton(secondaryButton, primary: false)
-                secondaryButton.isHidden = false
-            }
+            secondaryButton.title = "发布页"
+            styleActionButton(secondaryButton, primary: false)
+            secondaryButton.isHidden = false
             dismissButton.isHidden = false
         }
 
+        messageLabel.toolTip = messageLabel.stringValue
         progressTrack.isHidden = !showsProgress
         needsLayout = true
         layoutSubtreeIfNeeded()
@@ -207,12 +205,12 @@ final class UpdateBannerView: NSView {
             rightCursor -= (bw + 4)
         }
         if !secondaryButton.isHidden {
-            let bw: CGFloat = 46
+            let bw: CGFloat = 50
             secondaryButton.frame = NSRect(x: rightCursor - bw, y: (h - 20) / 2, width: bw, height: 20)
             rightCursor -= (bw + 4)
         }
         if !primaryButton.isHidden {
-            let bw: CGFloat = primaryButton.title.count >= 4 ? 58 : 42
+            let bw: CGFloat = primaryButton.title.count >= 4 ? 58 : (primaryButton.title.count >= 3 ? 50 : 42)
             primaryButton.frame = NSRect(x: rightCursor - bw, y: (h - 20) / 2, width: bw, height: 20)
             rightCursor -= (bw + 6)
         }
@@ -228,7 +226,7 @@ final class UpdateBannerView: NSView {
         if showsProgress {
             let trackW = max(20, rightCursor - labelX)
             progressTrack.frame = NSRect(x: labelX, y: 4, width: trackW, height: 3)
-            let fillW = max(2, trackW * CGFloat(currentProgress))
+            let fillW = currentProgress > 0.001 ? max(2, trackW * CGFloat(currentProgress)) : 0
             progressFill.frame = NSRect(x: 0, y: 0, width: fillW, height: 3)
         }
     }

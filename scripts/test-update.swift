@@ -714,6 +714,158 @@ runTest("testFinalReviewImportantFixes") {
     expect(fm.fileExists(atPath: freshSwap.path), "recent .NotchCat.app.new.* preserved")
 }
 
+runTest("testSecurityHardeningAuditFixes") {
+    let fm = FileManager.default
+    let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("nc-sec-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: root) }
+    let stagingBase = root.appendingPathComponent("UpdateStaging", isDirectory: true)
+    let opDir = stagingBase.appendingPathComponent("uuid-1", isDirectory: true)
+    try fm.createDirectory(at: opDir, withIntermediateDirectories: true)
+
+    // H1: validatedReadyPath allows stagingBase/uuid-1/ready.json and blocks escapes/symlinks
+    let validReady = opDir.appendingPathComponent("ready.json").path
+    expect(UpdateManager.validatedReadyPath(validReady, within: stagingBase) != nil, "valid readyPath inside stagingBase allowed")
+    expect(UpdateManager.validatedReadyPath("/tmp/evil-ready.json", within: stagingBase) == nil, "readyPath outside stagingBase rejected")
+    expect(UpdateManager.validatedReadyPath(opDir.appendingPathComponent("other.json").path, within: stagingBase) == nil, "non-ready.json filename rejected")
+    let symDir = stagingBase.appendingPathComponent("sym-op", isDirectory: true)
+    try fm.createSymbolicLink(atPath: symDir.path, withDestinationPath: "/tmp")
+    expect(UpdateManager.validatedReadyPath(symDir.appendingPathComponent("ready.json").path, within: stagingBase) == nil, "symlinked parent dir rejected")
+
+    // H4: removePendingFile only deletes when nonce matches
+    let pURL = stagingBase.appendingPathComponent("pending.json")
+    let pData = try JSONEncoder().encode(PendingUpdateHandshake(nonce: "nonce-NEW", expectedVersion: "v1.2.1", readyPath: validReady))
+    try pData.write(to: pURL)
+    UpdateManager.removePendingFile(at: pURL, ifMatchingNonce: "nonce-OLD")
+    expect(fm.fileExists(atPath: pURL.path), "mismatched nonce does NOT delete pending.json")
+    UpdateManager.removePendingFile(at: pURL, ifMatchingNonce: "nonce-NEW")
+    expect(!fm.fileExists(atPath: pURL.path), "matching nonce deletes pending.json")
+
+    // M2: validateCLIPaths rejects arbitrary directories
+    let appSup = UpdateManager.appSupportDir
+    let sBase = UpdateManager.stagingBaseDir
+    expect(
+        UpdateApplier.validateCLIPaths(
+            targetURL: URL(fileURLWithPath: "/Applications/NotchCat.app"),
+            stagedURL: URL(fileURLWithPath: "/Applications/.NotchCat.app.new.abc"),
+            stagingDir: sBase.appendingPathComponent("abc"),
+            pendingURL: sBase.appendingPathComponent("pending.json"),
+            rollbackURL: appSup.appendingPathComponent("update-rollback.json")
+        ),
+        "valid CLI paths accepted"
+    )
+    expect(
+        !UpdateApplier.validateCLIPaths(
+            targetURL: URL(fileURLWithPath: "/Applications/Safari.app"),
+            stagedURL: URL(fileURLWithPath: "/Applications/.NotchCat.app.new.abc"),
+            stagingDir: sBase.appendingPathComponent("abc"),
+            pendingURL: sBase.appendingPathComponent("pending.json"),
+            rollbackURL: appSup.appendingPathComponent("update-rollback.json")
+        ),
+        "arbitrary target bundle rejected"
+    )
+    expect(
+        !UpdateApplier.validateCLIPaths(
+            targetURL: URL(fileURLWithPath: "/Applications/NotchCat.app"),
+            stagedURL: URL(fileURLWithPath: "/Applications/.NotchCat.app.new.abc"),
+            stagingDir: URL(fileURLWithPath: "/tmp/arbitrary"),
+            pendingURL: sBase.appendingPathComponent("pending.json"),
+            rollbackURL: appSup.appendingPathComponent("update-rollback.json")
+        ),
+        "arbitrary stagingDir rejected"
+    )
+
+    // Low: user:pass@ URL rejected
+    expect(!UpdateManager.isAllowedRemoteURL(URL(string: "https://user:pass@github.com/Miracle200606/notchcat")!), "credentialed URL rejected")
+
+    // M4: setuid bit on NotchCat binary rejected
+    let suidDir = root.appendingPathComponent("suid-case")
+    let suidApp = suidDir.appendingPathComponent("NotchCat.app")
+    let suidMacOS = suidApp.appendingPathComponent("Contents/MacOS")
+    try fm.createDirectory(at: suidMacOS, withIntermediateDirectories: true)
+    let plist: [String: Any] = [
+        "CFBundleIdentifier": "local.miracle200606.NotchCat",
+        "CFBundleExecutable": "NotchCat",
+        "CFBundleShortVersionString": "1.2.1",
+        "CFBundleVersion": "1103",
+        "LSMinimumSystemVersion": "15.0"
+    ]
+    try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        .write(to: suidApp.appendingPathComponent("Contents/Info.plist"))
+    for bin in ["NotchCat", "notchcat-hook"] {
+        let p = suidMacOS.appendingPathComponent(bin)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: p)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: p.path)
+    }
+    _ = chmod(suidMacOS.appendingPathComponent("NotchCat").path, 0o4755)
+    expect(UpdateManager.validateExtractedBundle(extractDir: suidDir, expectedTag: "v1.2.1", verifyCodesign: false) != nil, "setuid executable rejected")
+
+    // M9: manual check stays alive when auto-update toggle is turned OFF
+    let (ud, suite) = makeIsolatedDefaults()
+    defer { ud.removePersistentDomain(forName: suite) }
+    let k1 = Curve25519.Signing.PrivateKey()
+    let pub1 = k1.publicKey.rawRepresentation.base64EncodedString()
+    let (_, d130) = try makeSignedManifest(tag: "v1.3.0", payload: Data("z".utf8), privateKey: k1)
+    MockURLProtocol.handler = { req in
+        (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, d130)
+    }
+    let mgr = UpdateManager(
+        currentVersionOverride: "1.2.0",
+        publicKeysOverride: [pub1],
+        defaults: ud,
+        sessionConfiguration: makeMockSessionConfig()
+    )
+    mgr.checkForUpdates(manual: true)
+    mgr.isAutoCheckEnabled = false
+    let arrived = waitUntil(timeout: 1.5) {
+        if case .available = mgr.state { return true }
+        return false
+    }
+    expect(arrived, "manual check is not killed by disabling background auto-check")
+
+    // M1: non-2xx archive download cancels cleanly without hanging/failing badly
+    do {
+        let (ud2, suite2) = makeIsolatedDefaults()
+        defer { ud2.removePersistentDomain(forName: suite2) }
+        ud2.set(0.0, forKey: UpdateManager.lastCheckAtKey)
+        let (m130, d130m) = try makeSignedManifest(tag: "v1.3.0", payload: Data("zip-bytes".utf8), privateKey: k1)
+        MockURLProtocol.handler = { req in
+            if req.url!.lastPathComponent == "update-v1.json" {
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, d130m)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 502, httpVersion: nil, headerFields: nil)!, Data(repeating: 0x41, count: 65536))
+        }
+        let mgr2 = UpdateManager(
+            currentVersionOverride: "1.2.0",
+            publicKeysOverride: [pub1],
+            defaults: ud2,
+            sessionConfiguration: makeMockSessionConfig()
+        )
+        mgr2.forceStateForTesting(.available(m130, bannerDismissed: false))
+        mgr2.startInstall()
+        let failed = waitUntil(timeout: 2.0) {
+            if case .failed(let msg, _) = mgr2.state {
+                return msg.contains("502")
+            }
+            return false
+        }
+        expect(failed, "non-2xx download surfaces HTTP 502 immediately without buffering full body")
+    }
+
+    // M7: SoundManager NaN volume guard & 7 pre-prepared effects
+    let sm = SoundManager()
+    let origVol = UserDefaults.standard.object(forKey: "NotchCatSoundVolume")
+    defer {
+        if let origVol {
+            UserDefaults.standard.set(origVol, forKey: "NotchCatSoundVolume")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "NotchCatSoundVolume")
+        }
+    }
+    UserDefaults.standard.set(Float.nan, forKey: "NotchCatSoundVolume")
+    expect(sm.volume.isFinite && abs(sm.volume - 0.70) < 0.001, "SoundManager guards against NaN volume (does not jump to 1.0)")
+    expect(SoundManager.Effect.allCases.count == 7, "all 7 sound effects present")
+}
+
 print("Total assertions: \(totalTests), Failed: \(failedTests)")
 exit(failedTests == 0 ? 0 : 1)
     }

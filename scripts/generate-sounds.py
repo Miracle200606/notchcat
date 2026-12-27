@@ -153,20 +153,31 @@ def add_micro_reverb(left, right, wet: float = 0.18):
     return out_l, out_r
 
 
-def write_wav(path: str, left, right, target_peak: float = 0.54, cutoff_hz: float = 2800.0):
+def write_wav(path: str, left, right, target_peak: float = 0.54, cutoff_hz: float = 2800.0, lead_in_ms: float = 40.0):
     left = lowpass_1pole(left, cutoff_hz)
     right = lowpass_1pole(right, cutoff_hz)
     left, right = add_micro_reverb(left, right, wet=0.18)
+
+    # Apply gentle 6ms cosine fade-in on the musical onset so no transient click occurs
+    fade_in = min(len(left), int(0.006 * SAMPLE_RATE))
+    for i in range(fade_in):
+        g = 0.5 * (1.0 - math.cos(math.pi * i / max(1, fade_in)))
+        left[i] *= g
+        right[i] *= g
+
     # Apply gentle 12ms fade-out at end to guarantee zero tail click
-    fade = min(len(left), int(0.012 * SAMPLE_RATE))
-    for i in range(fade):
-        g = i / max(1, fade)
+    fade_out = min(len(left), int(0.012 * SAMPLE_RATE))
+    for i in range(fade_out):
+        g = i / max(1, fade_out)
         left[len(left) - 1 - i] *= g
         right[len(right) - 1 - i] *= g
 
     peak = max(max(abs(x) for x in left), max(abs(x) for x in right), 1e-6)
     scale = target_peak / peak
-    frames = bytearray()
+
+    # Prepend clean silent lead-in so macOS CoreAudio wake-up never swallows the first note attack
+    pad_frames = int(SAMPLE_RATE * (lead_in_ms / 1000.0))
+    frames = bytearray(pad_frames * 4)
     for l, r in zip(left, right):
         sl = int(max(-1.0, min(1.0, soft_clip(l * scale))) * 32767.0)
         sr = int(max(-1.0, min(1.0, soft_clip(r * scale))) * 32767.0)

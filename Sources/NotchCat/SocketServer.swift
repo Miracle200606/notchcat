@@ -13,6 +13,7 @@ final class SocketServer {
 
     private var lockFd: Int32 = -1
     private var listenFd: Int32 = -1
+    private var boundSocketDev: dev_t = 0
     private var boundSocketInode: ino_t = 0
     private var socketPath: String = ""
     private var acceptSource: DispatchSourceRead?
@@ -40,8 +41,15 @@ final class SocketServer {
             return false
         }
 
+        var dirStat = stat()
+        guard lstat(dir, &dirStat) == 0,
+              (dirStat.st_mode & S_IFMT) == S_IFDIR,
+              dirStat.st_uid == getuid() else {
+            return false
+        }
+
         let lockPath = (dir as NSString).appendingPathComponent("notchcat.lock")
-        let lfd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        let lfd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard lfd >= 0 else { return false }
         if flock(lfd, LOCK_EX | LOCK_NB) != 0 {
             close(lfd)
@@ -100,6 +108,7 @@ final class SocketServer {
 
         var st = stat()
         if lstat(sockPath, &st) == 0 {
+            boundSocketDev = st.st_dev
             boundSocketInode = st.st_ino
         }
         socketPath = sockPath
@@ -130,7 +139,8 @@ final class SocketServer {
             listenFd = -1
             if !socketPath.isEmpty {
                 var st = stat()
-                if lstat(socketPath, &st) == 0, boundSocketInode == 0 || st.st_ino == boundSocketInode {
+                if lstat(socketPath, &st) == 0,
+                   boundSocketInode == 0 || (st.st_ino == boundSocketInode && st.st_dev == boundSocketDev) {
                     unlink(socketPath)
                 }
             }
@@ -156,6 +166,12 @@ final class SocketServer {
                 break
             }
             _ = fcntl(clientFd, F_SETFD, FD_CLOEXEC)
+            var peerUID: uid_t = 0
+            var peerGID: gid_t = 0
+            guard getpeereid(clientFd, &peerUID, &peerGID) == 0, peerUID == getuid() else {
+                close(clientFd)
+                continue
+            }
             var one: Int32 = 1
             setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 
@@ -188,6 +204,7 @@ final class SocketServer {
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 8192)
         var overflow = false
+        var gotEOF = false
 
         while true {
             let remaining = deadlineMs - Self.monotonicMs()
@@ -210,6 +227,7 @@ final class SocketServer {
                 buffer.append(contentsOf: chunk[0..<n])
             } else if n == 0 {
                 // EOF — one connection equals one complete JSON payload.
+                gotEOF = true
                 break
             } else {
                 if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
@@ -217,7 +235,7 @@ final class SocketServer {
             }
         }
 
-        guard !overflow, !buffer.isEmpty else { return }
+        guard gotEOF, !overflow, !buffer.isEmpty else { return }
         DispatchQueue.main.async { [weak self] in
             self?.onMessage(buffer)
         }

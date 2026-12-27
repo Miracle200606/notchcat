@@ -23,6 +23,7 @@ echo "Compiling notchcat-hook (arm64, macOS 15.0+)..."
 clang -O2 \
     -arch arm64 \
     -mmacosx-version-min=15.0 \
+    -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
     -Wall -Wextra -Werror \
     "$ROOT_DIR/Sources/Hook/notchcat-hook.c" \
     -o "$MACOS_DIR/notchcat-hook"

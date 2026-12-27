@@ -21,6 +21,7 @@ if [ "$#" -lt 1 ]; then
 fi
 
 if [ "$1" = "--keygen" ]; then
+    umask 077
     FORCE=0
     if [ "${2:-}" = "--force" ]; then
         FORCE=1
@@ -47,9 +48,30 @@ import Foundation
 let keyPath = CommandLine.arguments[1]
 let priv = Curve25519.Signing.PrivateKey()
 let privB64 = priv.rawRepresentation.base64EncodedString() + "\n"
-let url = URL(fileURLWithPath: keyPath)
-try Data(privB64.utf8).write(to: url, options: .atomic)
-_ = chmod(keyPath, 0o600)
+let tmpPath = keyPath + ".tmp.\(getpid())"
+let fd = open(tmpPath, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY, 0o600)
+guard fd >= 0 else {
+    fputs("Error: Failed to create temporary key file.\n", stderr)
+    exit(1)
+}
+let data = Data(privB64.utf8)
+let ok = data.withUnsafeBytes { rawBuf -> Bool in
+    guard let base = rawBuf.baseAddress else { return false }
+    var off = 0
+    while off < rawBuf.count {
+        let n = write(fd, base.advanced(by: off), rawBuf.count - off)
+        if n > 0 { off += n }
+        else if n < 0 && errno == EINTR { continue }
+        else { return false }
+    }
+    return true
+}
+let closeRC = close(fd)
+guard ok, closeRC == 0, rename(tmpPath, keyPath) == 0 else {
+    unlink(tmpPath)
+    fputs("Error: Failed to save private key atomically.\n", stderr)
+    exit(1)
+}
 print(priv.publicKey.rawRepresentation.base64EncodedString())
 SWIFT
 )
@@ -72,8 +94,13 @@ ASSET_NAME="NotchCat-$TAG-arm64.zip"
 ZIP_PATH="$BUILD_DIR/$ASSET_NAME"
 MANIFEST_PATH="$BUILD_DIR/update-v1.json"
 
-# 1. Pre-flight: clean git working tree
+# 1. Pre-flight: on main branch, clean git working tree
 cd "$ROOT_DIR"
+BRANCH=$(git rev-parse --abbrev-ref HEAD)
+if [ "$BRANCH" != "main" ]; then
+    echo "Error: Release must be run from 'main' branch (current: $BRANCH)." >&2
+    exit 1
+fi
 if [ -n "$(git status --porcelain)" ]; then
     echo "Error: Git working tree is not clean. Commit or stash changes before releasing." >&2
     exit 1
@@ -140,7 +167,16 @@ NEXT_BUILD=$((CUR_BUILD + 1))
 "$PLISTBUDDY" -c "Set :CFBundleVersion $NEXT_BUILD" "$PLIST"
 echo "Updated Info.plist: CFBundleShortVersionString=$VERSION, CFBundleVersion=$NEXT_BUILD"
 
-# 4. Build & sign bundle
+# 4. Run unit tests, build & sign bundle
+mkdir -p "$BUILD_DIR"
+swiftc -O -parse-as-library -target arm64-apple-macos15.0 -sdk "$(xcrun --show-sdk-path)" -framework AppKit -framework AVFoundation -D NOTCHCAT_UNIT_TEST \
+    "$ROOT_DIR/Sources/NotchCat/UpdateManager.swift" \
+    "$ROOT_DIR/Sources/NotchCat/SocketServer.swift" \
+    "$ROOT_DIR/Sources/NotchCat/SoundManager.swift" \
+    "$ROOT_DIR/scripts/test-update.swift" \
+    -o "$BUILD_DIR/test-update"
+"$BUILD_DIR/test-update"
+
 "$ROOT_DIR/scripts/build.sh"
 codesign --verify --deep --strict "$BUILD_DIR/NotchCat.app"
 
@@ -234,9 +270,11 @@ gh release create "$TAG" "$ZIP_PATH" "$MANIFEST_PATH" \
     --title "NotchCat $TAG" \
     --generate-notes
 
-ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name')
-printf '%s\n' "$ASSETS" | grep -Fxq "$ASSET_NAME"
-printf '%s\n' "$ASSETS" | grep -Fxq "update-v1.json"
+LOCAL_ZIP_SIZE=$(stat -f "%z" "$ZIP_PATH")
+LOCAL_MANIFEST_SIZE=$(stat -f "%z" "$MANIFEST_PATH")
+ASSET_REPORT=$(gh release view "$TAG" --json assets --jq '.assets[] | "\(.name):\(.size)"')
+printf '%s\n' "$ASSET_REPORT" | grep -Fxq "$ASSET_NAME:$LOCAL_ZIP_SIZE"
+printf '%s\n' "$ASSET_REPORT" | grep -Fxq "update-v1.json:$LOCAL_MANIFEST_SIZE"
 
 gh release edit "$TAG" --draft=false
 echo "Published GitHub Release $TAG with $ASSET_NAME and update-v1.json."

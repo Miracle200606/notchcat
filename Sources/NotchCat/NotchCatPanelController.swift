@@ -70,6 +70,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     private var lastMusicPlayingState: Bool?
     private var isUpdateBannerVisible = false
     private var updateAutoCloseWork: DispatchWorkItem?
+    private var volumePreviewWork: DispatchWorkItem?
     private var suppressNextMenuCloseCollapse = false
 
     private let contextMenu = NSMenu()
@@ -580,8 +581,9 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     }
 
     private func refreshMenuState() {
-        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.1.0"
+        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
         menuHeaderItem.title = "NotchCat v\(ver) · \(heroCat.breed.displayName) · \(store.snapshot.state.label)"
+        openButton.isEnabled = (NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.antigravity") != nil)
         menuBreedItem.title = "小猫品种（\(heroCat.breed.displayName)）"
         for (breed, item) in breedMenuItems {
             item.state = (breed == heroCat.breed) ? .on : .off
@@ -639,9 +641,9 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             updateMainMenuItem.image = menuSymbol("xmark.circle")
             updateMainMenuItem.isEnabled = true
         case .verifying(let m):
-            updateMainMenuItem.title = "正在校验 \(m.tag)…"
-            updateMainMenuItem.image = menuSymbol("checkmark.shield")
-            updateMainMenuItem.isEnabled = false
+            updateMainMenuItem.title = "正在校验 \(m.tag) · 取消"
+            updateMainMenuItem.image = menuSymbol("xmark.circle")
+            updateMainMenuItem.isEnabled = true
         case .installing(let m):
             updateMainMenuItem.title = "正在准备重启至 \(m.tag)…"
             updateMainMenuItem.image = menuSymbol("arrow.clockwise.circle")
@@ -709,6 +711,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     }
 
     private func handleActiveSpaceDidChange() {
+        suppressNextMenuCloseCollapse = false
         if isMenuOpen {
             contextMenu.cancelTrackingWithoutAnimation()
             isMenuOpen = false
@@ -1296,8 +1299,8 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
 
         if let prevState, prevState != snapshot.state, !screenAsleep {
             if snapshot.state == .done {
-                // Gentle 50%-volume completion chime: noticeable cue without breaking immersion!
-                sounds.play(.finish, volumeScale: 0.50)
+                // Gentle completion chime with enough presence even at low master volume.
+                sounds.play(.finish, volumeScale: 0.65)
             } else if wasExpanded {
                 // Other state sounds play ONLY when the user already has the card expanded
                 switch snapshot.state {
@@ -1615,9 +1618,17 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
         soundMenuItem.image = sym
         soundMenuItem.state = pct > 0 ? .on : .off
 
-        // Play a soft live preview chime when user finishes dragging the slider
-        if let ev = NSApp.currentEvent, ev.type == .leftMouseUp || ev.type == .keyUp {
-            sounds.play(.open, ignoreCooldown: true)
+        // Debounced preview chime (works reliably inside NSMenu tracking & keyboard arrow adjusts).
+        volumePreviewWork?.cancel()
+        volumePreviewWork = nil
+        if pct > 0 {
+            let work = DispatchWorkItem { [weak self] in
+                self?.sounds.play(.open)
+            }
+            volumePreviewWork = work
+            RunLoop.main.add(Timer(fire: Date().addingTimeInterval(0.16), interval: 0, repeats: false) { _ in
+                work.perform()
+            }, forMode: .common)
         }
     }
 
@@ -1760,7 +1771,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             suppressNextMenuCloseCollapse = true
             presentUpdateFeedback(autoCloseAfter: nil)
             updateManager.startInstall()
-        case .downloading:
+        case .downloading, .verifying:
             updateManager.cancelActiveOperation()
         case .manualRequired:
             updateManager.openReleasePage()
