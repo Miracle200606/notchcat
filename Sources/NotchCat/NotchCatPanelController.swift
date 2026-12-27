@@ -183,6 +183,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
     func shutdown() {
         stopTimers()
         removeExpandedMonitors()
+        sounds.shutdown()
         music.shutdown()
         if let screenChangeObserver {
             NotificationCenter.default.removeObserver(screenChangeObserver)
@@ -697,6 +698,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             object: nil, queue: .main
         ) { [weak self] _ in
             self?.screenAsleep = true
+            self?.sounds.setScreenAsleep(true)
             self?.stopTimers()
         }
         wakeObserver = wsnc.addObserver(
@@ -704,6 +706,7 @@ final class NotchCatPanelController: NSObject, NSMenuDelegate, NSGestureRecogniz
             object: nil, queue: .main
         ) { [weak self] _ in
             self?.screenAsleep = false
+            self?.sounds.setScreenAsleep(false)
             self?.repositionPanel()
             self?.panel.orderFrontRegardless()
             self?.startFrameTimer()

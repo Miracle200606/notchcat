@@ -864,6 +864,7 @@ runTest("testSecurityHardeningAuditFixes") {
     UserDefaults.standard.set(Float.nan, forKey: "NotchCatSoundVolume")
     expect(sm.volume.isFinite && abs(sm.volume - 0.70) < 0.001, "SoundManager guards against NaN volume (does not jump to 1.0)")
     expect(SoundManager.Effect.allCases.count == 7, "all 7 sound effects present")
+    sm.shutdown()
 }
 
 print("Total assertions: \(totalTests), Failed: \(failedTests)")

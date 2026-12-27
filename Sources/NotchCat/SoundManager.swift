@@ -1,11 +1,16 @@
 import AVFoundation
 import AppKit
+import CoreAudio
 
 /// Low-latency sound player backed by pre-prepared `AVAudioPlayer` instances.
 /// - Preloads and calls `prepareToPlay()` on startup so CoreAudio never clips the attack.
 /// - Reuses a bounded per-effect pool (re-prepared after finishing via delegate) to avoid
 ///   per-play WAV decoding overhead and leaked audio buffers.
 /// - Safe against `NaN` defaults, corrupt WAV assets, and mute/volume changes mid-playback.
+/// - Automatically runs a whisper-inaudible (~ -96 dBFS) keep-alive stream ONLY while the
+///   default output device is an external USB/Bluetooth DAC (e.g. EPZ TP35 Pro), preventing
+///   hardware auto-mute relays from swallowing the first note. Stops immediately on built-in
+///   speakers, mute, or display sleep.
 final class SoundManager: NSObject, AVAudioPlayerDelegate {
     enum Effect: String, CaseIterable {
         case open
@@ -49,6 +54,19 @@ final class SoundManager: NSObject, AVAudioPlayerDelegate {
     private var activePlayers: [(player: AVAudioPlayer, effect: Effect, volumeScale: Float)] = []
     private var lastPlayedAt: [Effect: TimeInterval] = [:]
 
+    // Smart external USB/Bluetooth DAC keep-alive state
+    private var screenAsleep = false
+    private var defaultOutputIsExternal = false
+    private var keepAliveEngine: AVAudioEngine?
+    private var keepAliveSource: AVAudioSourceNode?
+    private var configChangeObserver: NSObjectProtocol?
+    private var routeListenerBlock: AudioObjectPropertyListenerBlock?
+    private let routeListenerAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+
     var isEnabled: Bool {
         get {
             if UserDefaults.standard.object(forKey: Self.enabledKey) == nil {
@@ -61,6 +79,7 @@ final class SoundManager: NSObject, AVAudioPlayerDelegate {
             if !newValue {
                 stopAllActive()
             }
+            updateKeepAliveState()
         }
     }
 
@@ -85,12 +104,169 @@ final class SoundManager: NSObject, AVAudioPlayerDelegate {
                     entry.player.volume = effectiveGain(for: entry.effect, master: clamped, scale: entry.volumeScale)
                 }
             }
+            updateKeepAliveState()
         }
     }
 
     override init() {
         super.init()
         preloadAll()
+        defaultOutputIsExternal = Self.isDefaultOutputExternalDAC()
+        installAudioRouteListeners()
+        updateKeepAliveState()
+    }
+
+    deinit {
+        shutdown()
+    }
+
+    func setScreenAsleep(_ asleep: Bool) {
+        screenAsleep = asleep
+        updateKeepAliveState()
+    }
+
+    func shutdown() {
+        stopKeepAlive()
+        stopAllActive()
+        if let block = routeListenerBlock {
+            var addr = routeListenerAddress
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &addr,
+                DispatchQueue.main,
+                block
+            )
+            routeListenerBlock = nil
+        }
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configChangeObserver = nil
+        }
+    }
+
+    private func installAudioRouteListeners() {
+        var addr = routeListenerAddress
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let nowExternal = Self.isDefaultOutputExternalDAC()
+                let changed = (nowExternal != self.defaultOutputIsExternal)
+                self.defaultOutputIsExternal = nowExternal
+                if changed || nowExternal {
+                    // Restart cleanly on route switch so engine binds to the new output device.
+                    self.stopKeepAlive()
+                    self.updateKeepAliveState()
+                }
+            }
+        }
+        routeListenerBlock = block
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            DispatchQueue.main,
+            block
+        )
+
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.defaultOutputIsExternal = Self.isDefaultOutputExternalDAC()
+            self.stopKeepAlive()
+            self.updateKeepAliveState()
+        }
+    }
+
+    static func isDefaultOutputExternalDAC() -> Bool {
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var devAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &devAddr, 0, nil, &size, &deviceID) == noErr,
+              deviceID != AudioDeviceID(kAudioObjectUnknown) else {
+            return false
+        }
+
+        var transport: UInt32 = 0
+        var tSize = UInt32(MemoryLayout<UInt32>.size)
+        var tAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(deviceID, &tAddr, 0, nil, &tSize, &transport) == noErr else {
+            return false
+        }
+        return transport == kAudioDeviceTransportTypeUSB
+            || transport == kAudioDeviceTransportTypeBluetooth
+            || transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    private func updateKeepAliveState() {
+        let shouldRun = isEnabled && volume > 0.005 && !screenAsleep && defaultOutputIsExternal
+        if shouldRun {
+            startKeepAliveIfNeeded()
+        } else {
+            stopKeepAlive()
+        }
+    }
+
+    private func startKeepAliveIfNeeded() {
+        guard keepAliveEngine == nil else { return }
+        let engine = AVAudioEngine()
+        let outputFormat = engine.outputNode.outputFormat(forBus: 0)
+        guard outputFormat.sampleRate > 0, outputFormat.channelCount > 0 else { return }
+        let sampleRate = outputFormat.sampleRate
+        let channels = outputFormat.channelCount
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: channels) else { return }
+
+        // Fast allocation-free LCG producing ultra-quiet ~ -96 dBFS non-zero dither
+        // so Cirrus Logic / USB DAC auto-mute relays stay awake without any audible hum.
+        var lcgState: UInt64 = 0x9E37_79B9_7F4A_7C15
+        let amp: Float = 1.6e-5 // ~ -96 dBFS
+
+        let source = AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            let frames = Int(frameCount)
+            for i in 0..<frames {
+                lcgState = lcgState &* 6364136223846793005 &+ 1442695040888963407
+                let signed = Float(Int32(truncatingIfNeeded: lcgState >> 33)) / Float(Int32.max)
+                let sample = signed * amp
+                for buf in abl {
+                    guard let ptr = buf.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                    ptr[i] = sample
+                }
+            }
+            return noErr
+        }
+
+        engine.attach(source)
+        engine.connect(source, to: engine.mainMixerNode, format: format)
+        engine.mainMixerNode.outputVolume = 1.0
+        engine.prepare()
+        do {
+            try engine.start()
+            self.keepAliveSource = source
+            self.keepAliveEngine = engine
+        } catch {
+            engine.stop()
+        }
+    }
+
+    private func stopKeepAlive() {
+        if let engine = keepAliveEngine {
+            engine.stop()
+            if let source = keepAliveSource {
+                engine.detach(source)
+            }
+        }
+        keepAliveSource = nil
+        keepAliveEngine = nil
     }
 
     private func preloadAll() {
