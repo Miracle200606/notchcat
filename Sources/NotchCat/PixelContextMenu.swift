@@ -43,8 +43,11 @@ final class PixelContextMenu: NSObject {
     private var subView: PixelMenuContentView?
 
     private var outsideClickMonitor: Any?
+    private var localClickMonitor: Any?
     private var escapeKeyMonitor: Any?
+    private var localEscapeKeyMonitor: Any?
     private var mouseMoveMonitor: Any?
+    private var openGeneration: Int = 0
 
     private(set) var isOpen = false
     private var anchorPoint: NSPoint = .zero
@@ -57,6 +60,7 @@ final class PixelContextMenu: NSObject {
 
     func show(entries: [PixelMenuEntry], at screenPoint: NSPoint) {
         dismiss(animated: false)
+        openGeneration &+= 1
         onWillOpen?()
 
         let width: CGFloat = 232
@@ -198,18 +202,40 @@ final class PixelContextMenu: NSObject {
 
     private func installMonitors() {
         removeMonitors()
+        let gen = openGeneration
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            guard let self, self.isOpen else { return }
+            guard let self, self.isOpen, self.openGeneration == gen else { return }
             let pt = NSEvent.mouseLocation
             let inMain = self.mainPanel?.frame.contains(pt) ?? false
             let inSub = self.subPanel?.frame.contains(pt) ?? false
             if !inMain && !inSub {
-                DispatchQueue.main.async { self.dismiss(animated: false) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isOpen, self.openGeneration == gen else { return }
+                    self.dismiss(animated: false)
+                }
             }
         }
+        // Global monitors only observe other apps; catch clicks on NotchCat's own card/wing locally.
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, self.isOpen else { return event }
+            let isMenuWindow = (event.window != nil && (event.window === self.mainPanel || event.window === self.subPanel))
+            if !isMenuWindow {
+                self.dismiss(animated: false)
+                return nil
+            }
+            return event
+        }
         escapeKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.isOpen, event.keyCode == 53 else { return }
-            DispatchQueue.main.async { self.dismiss(animated: false) }
+            guard let self, self.isOpen, self.openGeneration == gen, event.keyCode == 53 else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isOpen, self.openGeneration == gen else { return }
+                self.dismiss(animated: false)
+            }
+        }
+        localEscapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.isOpen, event.keyCode == 53 else { return event }
+            self.dismiss(animated: false)
+            return nil
         }
         // Global mouseMoved so hover highlights always stay crisp even when NotchCat is non-active.
         mouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
@@ -241,7 +267,9 @@ final class PixelContextMenu: NSObject {
 
     private func removeMonitors() {
         if let m = outsideClickMonitor { NSEvent.removeMonitor(m); outsideClickMonitor = nil }
+        if let m = localClickMonitor { NSEvent.removeMonitor(m); localClickMonitor = nil }
         if let m = escapeKeyMonitor { NSEvent.removeMonitor(m); escapeKeyMonitor = nil }
+        if let m = localEscapeKeyMonitor { NSEvent.removeMonitor(m); localEscapeKeyMonitor = nil }
         if let m = mouseMoveMonitor { NSEvent.removeMonitor(m); mouseMoveMonitor = nil }
     }
 }

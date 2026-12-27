@@ -51,13 +51,12 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     private let pillDot = NSView()
 
     private let cardContent = NSView()
-    private let stateBadge = StardewBoxView()
+    private let stateBadge = NSView()
     private let stateBadgeDot = NSView()
     private let stateLabel = NSTextField(labelWithString: "休息中")
     private let toolLabel = NSTextField(labelWithString: "工具：—")
     private let elapsedLabel = NSTextField(labelWithString: "耗时：--:--")
-    private let musicBar = StardewBoxView()
-    private let musicArtworkFrame = StardewBoxView()
+    private let musicBar = NSView()
     private let musicArtworkView = AnimatedArtworkView()
     private let musicArtworkIcon = NSImageView()
     private let musicTitleLabel = NSTextField(labelWithString: "Apple Music")
@@ -223,20 +222,18 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         cardContent.alphaValue = 0
         cardContent.isHidden = true
 
-        stateBadge.compact = true
-        stateBadge.showRivets = false
+        stateBadge.wantsLayer = true
+        stateBadge.layer?.cornerRadius = 9
 
         stateBadgeDot.wantsLayer = true
-        stateBadgeDot.layer?.cornerRadius = 0
-        stateBadgeDot.layer?.borderWidth = 1.0
-        stateBadgeDot.layer?.borderColor = StardewTheme.ink.cgColor
+        stateBadgeDot.layer?.cornerRadius = 3.5
 
         PixelFont.registerIfNeeded()
         stateLabel.font = PixelFont.ofSize(12)
-        stateLabel.textColor = StardewTheme.ink
+        stateLabel.textColor = .white
 
         toolLabel.font = PixelFont.ofSize(12)
-        toolLabel.textColor = StardewTheme.cardTextWarm
+        toolLabel.textColor = NSColor(calibratedWhite: 0.78, alpha: 1)
         toolLabel.lineBreakMode = .byTruncatingTail
         toolLabel.maximumNumberOfLines = 1
         toolLabel.usesSingleLineMode = true
@@ -244,55 +241,46 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         toolLabel.wantsLayer = true
 
         elapsedLabel.font = PixelFont.ofSize(12)
-        elapsedLabel.textColor = StardewTheme.cardTextSub
+        elapsedLabel.textColor = NSColor(calibratedWhite: 0.52, alpha: 1)
         elapsedLabel.maximumNumberOfLines = 1
         elapsedLabel.usesSingleLineMode = true
 
-        // Stardew warm-wood & parchment pixel dialog Apple Music bar (outer card stays pure #000000!)
-        musicBar.compact = true
-        musicBar.showRivets = true
-
-        musicArtworkFrame.compact = true
-        musicArtworkFrame.showRivets = false
-        musicArtworkFrame.fillColor = StardewTheme.parchmentHi
-        musicArtworkFrame.borderColor = StardewTheme.woodDark
-        musicArtworkFrame.borderHighlight = StardewTheme.woodMid
-        musicArtworkFrame.borderShadow = StardewTheme.ink
+        // Sleek monochrome Apple Music mini-player bar
+        musicBar.wantsLayer = true
+        musicBar.layer?.cornerRadius = 11
+        musicBar.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor
 
         musicArtworkView.wantsLayer = true
-        musicArtworkView.layer?.cornerRadius = 0
+        musicArtworkView.layer?.cornerRadius = 7
         musicArtworkView.layer?.masksToBounds = true
-        musicArtworkView.layer?.backgroundColor = StardewTheme.parchmentHi.cgColor
-        musicArtworkView.layer?.magnificationFilter = .nearest
-        musicArtworkView.layer?.minificationFilter = .nearest
+        musicArtworkView.layer?.backgroundColor = NSColor.white.cgColor
         musicArtworkView.imageScaling = .scaleProportionallyUpOrDown
 
-        musicArtworkIcon.image = StardewTheme.PixelIcon.note.image(pixelSize: 2.0, primary: StardewTheme.ink)
-        musicArtworkIcon.imageScaling = .scaleNone
+        let noteCfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .bold)
+        musicArtworkIcon.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: "Apple Music")?
+            .withSymbolConfiguration(noteCfg)
+        musicArtworkIcon.contentTintColor = .black
+        musicArtworkIcon.imageScaling = .scaleProportionallyDown
 
         musicTitleLabel.font = PixelFont.ofSize(12)
-        musicTitleLabel.textColor = StardewTheme.ink
+        musicTitleLabel.textColor = .white
         musicTitleLabel.lineBreakMode = .byTruncatingTail
         musicTitleLabel.maximumNumberOfLines = 1
-        musicTitleLabel.usesSingleLineMode = true
-        musicTitleLabel.cell?.truncatesLastVisibleLine = true
 
         musicArtistLabel.font = PixelFont.ofSize(12)
-        musicArtistLabel.textColor = StardewTheme.textMuted
+        musicArtistLabel.textColor = NSColor(calibratedWhite: 0.56, alpha: 1)
         musicArtistLabel.lineBreakMode = .byTruncatingTail
         musicArtistLabel.maximumNumberOfLines = 1
-        musicArtistLabel.usesSingleLineMode = true
-        musicArtistLabel.cell?.truncatesLastVisibleLine = true
 
-        styleMusicControlButton(musicPrevButton, icon: .prev, emphasized: false)
+        styleMusicControlButton(musicPrevButton, symbol: "backward.fill", size: 11, emphasized: false)
         musicPrevButton.target = self
         musicPrevButton.action = #selector(musicPrevious)
 
-        styleMusicControlButton(musicPlayPauseButton, icon: .play, emphasized: true)
+        styleMusicControlButton(musicPlayPauseButton, symbol: "play.fill", size: 12.5, emphasized: true)
         musicPlayPauseButton.target = self
         musicPlayPauseButton.action = #selector(musicTogglePlayPause)
 
-        styleMusicControlButton(musicNextButton, icon: .next, emphasized: false)
+        styleMusicControlButton(musicNextButton, symbol: "forward.fill", size: 11, emphasized: false)
         musicNextButton.target = self
         musicNextButton.action = #selector(musicNext)
 
@@ -321,8 +309,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         cardContent.addSubview(toolLabel)
         cardContent.addSubview(elapsedLabel)
         cardContent.addSubview(musicBar)
-        musicBar.addSubview(musicArtworkFrame)
-        musicArtworkFrame.addSubview(musicArtworkView)
+        musicBar.addSubview(musicArtworkView)
         musicArtworkView.addSubview(musicArtworkIcon)
         musicBar.addSubview(musicTitleLabel)
         musicBar.addSubview(musicArtistLabel)
@@ -363,22 +350,43 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         button.wantsLayer = true
         button.disableDefaultHighlight()
         button.font = PixelFont.ofSize(12)
-        button.pixelStyle = primary ? .primary : .secondary
+        button.contentTintColor = primary ? .black : NSColor(calibratedWhite: 0.88, alpha: 1)
+        button.layer?.cornerRadius = 9
         button.hoverScale = 1.03
         button.pressScale = 0.955
-        button.layer?.backgroundColor = NSColor.clear.cgColor
+        if primary {
+            button.baseBgColor = NSColor(calibratedWhite: 0.96, alpha: 1.0).cgColor
+            button.hoverBgColor = NSColor.white.cgColor
+            button.pressBgColor = NSColor(calibratedWhite: 0.82, alpha: 1.0).cgColor
+        } else {
+            button.baseBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
+            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.25).cgColor
+            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.34).cgColor
+        }
+        button.layer?.backgroundColor = button.baseBgColor
     }
 
-    private func styleMusicControlButton(_ button: AnimatedPillButton, icon: StardewTheme.PixelIcon, emphasized: Bool) {
+    private func styleMusicControlButton(_ button: AnimatedPillButton, symbol: String, size: CGFloat, emphasized: Bool) {
         button.isBordered = false
         button.wantsLayer = true
         button.disableDefaultHighlight()
-        button.pixelStyle = emphasized ? .primary : .ghost
-        button.pixelIcon = icon
-        button.pixelIconSize = emphasized ? 1.5 : 1.0
-        button.hoverScale = 1.12
-        button.pressScale = 0.88
-        button.layer?.backgroundColor = NSColor.clear.cgColor
+        button.imagePosition = .imageOnly
+        button.contentTintColor = emphasized ? .white : NSColor(calibratedWhite: 0.88, alpha: 1)
+        let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: symbol)?.withSymbolConfiguration(cfg)
+        button.layer?.cornerRadius = emphasized ? 13 : 12
+        button.hoverScale = 1.14
+        button.pressScale = 0.84
+        if emphasized {
+            button.baseBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
+            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.32).cgColor
+            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.42).cgColor
+        } else {
+            button.baseBgColor = NSColor.clear.cgColor
+            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
+            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.28).cgColor
+        }
+        button.layer?.backgroundColor = button.baseBgColor
     }
 
     private func setupMenu() {
@@ -897,14 +905,14 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         cardContent.alphaValue = contentAlpha
         cardContent.isHidden = contentAlpha < 0.02
 
-        // Top section: Stardew mini pixel status badge, warm cream tool & elapsed labels
+        // Top section: status badge, tool, elapsed (beside cat, aligned for crisp 12pt Fusion Pixel)
         stateBadge.frame = NSRect(x: 120, y: contentH - 36, width: 88, height: 22)
-        stateBadgeDot.frame = NSRect(x: 8, y: 7, width: 8, height: 8)
+        stateBadgeDot.frame = NSRect(x: 8, y: 7.5, width: 7, height: 7)
         stateLabel.frame = NSRect(x: 20, y: 3.5, width: 62, height: 15)
         toolLabel.frame = NSRect(x: 120, y: contentH - 63, width: cardW - 134, height: 18)
         elapsedLabel.frame = NSRect(x: 120, y: contentH - 84, width: cardW - 134, height: 17)
 
-        // Middle section: Stardew warm-wood & parchment Apple Music dialog bar
+        // Middle section: sleek monochrome Apple Music mini-player bar (42pt for crisp 2-line 12pt pixel font)
         let barW = cardW - 32
         let musicPhaseIn = max(0, min(1, (dt - 0.22) / 0.72))
         let musicEase = 1.0 - pow(1.0 - musicPhaseIn, 3.0)
@@ -912,11 +920,10 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         let musicBarY: CGFloat = isUpdateBannerVisible ? 86 : 48
         setFrameIfNeeded(musicBar, NSRect(x: 16, y: musicBarY + musicShiftY, width: barW, height: 42))
         musicBar.alphaValue = musicEase
-        setFrameIfNeeded(musicArtworkFrame, NSRect(x: 6, y: 6, width: 30, height: 30))
-        setFrameIfNeeded(musicArtworkView, NSRect(x: 3, y: 3, width: 24, height: 24))
-        setFrameIfNeeded(musicArtworkIcon, NSRect(x: 5, y: 5, width: 14, height: 14))
-        setFrameIfNeeded(musicTitleLabel, NSRect(x: 42, y: 21, width: barW - 134, height: 16))
-        setFrameIfNeeded(musicArtistLabel, NSRect(x: 42, y: 5, width: barW - 134, height: 15))
+        setFrameIfNeeded(musicArtworkView, NSRect(x: 6, y: 6, width: 30, height: 30))
+        setFrameIfNeeded(musicArtworkIcon, NSRect(x: 5, y: 5, width: 20, height: 20))
+        setFrameIfNeeded(musicTitleLabel, NSRect(x: 43, y: 21, width: barW - 130, height: 16))
+        setFrameIfNeeded(musicArtistLabel, NSRect(x: 43, y: 5, width: barW - 130, height: 15))
         setFrameIfNeeded(musicPrevButton, NSRect(x: barW - 84, y: 9, width: 24, height: 24))
         setFrameIfNeeded(musicPlayPauseButton, NSRect(x: barW - 58, y: 8, width: 26, height: 26))
         setFrameIfNeeded(musicNextButton, NSRect(x: barW - 30, y: 9, width: 24, height: 24))
@@ -1200,10 +1207,8 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         heroCat.state = snapshot.state
         let dotColor = dotNSColor(for: snapshot.state)
         stateBadgeDot.layer?.backgroundColor = dotColor.cgColor
-        stateBadge.fillColor = StardewTheme.parchment
-        stateBadge.borderColor = StardewTheme.woodMid
+        stateBadge.layer?.backgroundColor = dotColor.withAlphaComponent(0.18).cgColor
         stateLabel.stringValue = snapshot.state.label
-        stateLabel.textColor = StardewTheme.ink
         updateToolLabel(for: snapshot)
         updateElapsedText()
         refreshPillDotColor()
@@ -1256,22 +1261,26 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
         if let art = musicInfo.artwork {
             musicArtworkView.image = art
-            musicArtworkView.layer?.backgroundColor = StardewTheme.woodDark.cgColor
+            musicArtworkView.layer?.backgroundColor = NSColor(calibratedWhite: 0.14, alpha: 1).cgColor
             musicArtworkIcon.isHidden = true
         } else {
             musicArtworkView.image = nil
-            musicArtworkView.layer?.backgroundColor = StardewTheme.parchmentHi.cgColor
+            musicArtworkView.layer?.backgroundColor = NSColor.white.cgColor
             musicArtworkIcon.isHidden = false
         }
 
-        musicPlayPauseButton.pixelIcon = musicInfo.isPlaying ? .pause : .play
+        let symbolName = musicInfo.isPlaying ? "pause.fill" : "play.fill"
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
+        musicPlayPauseButton.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: symbolName)?.withSymbolConfiguration(cfg)
         if let prevPlaying = lastMusicPlayingState, prevPlaying != musicInfo.isPlaying, isExpanded {
             musicPlayPauseButton.playPop()
         }
         lastMusicPlayingState = musicInfo.isPlaying
-        musicBar.borderColor = musicInfo.isPlaying ? StardewTheme.goldFill : StardewTheme.woodMid
-        musicBar.borderHighlight = musicInfo.isPlaying ? StardewTheme.goldHi : StardewTheme.woodLight
-        musicBar.borderShadow = musicInfo.isPlaying ? StardewTheme.goldLo : StardewTheme.woodShadow
+        musicBar.layer?.backgroundColor = musicInfo.isPlaying
+            ? NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
+            : NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor
+        musicBar.layer?.borderWidth = musicInfo.isPlaying ? 1.0 : 0.0
+        musicBar.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
         if pixelMenu.isOpen {
             pixelMenu.updateEntries(buildPixelMenuEntries())
         }
@@ -1289,14 +1298,14 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         let friendlyTool = snapshot.lastTool.map { Self.friendlyToolName($0) }
         let prefix: String
         let value: String
-        let prefixColor = StardewTheme.cardTextSub
+        let prefixColor = NSColor(calibratedWhite: 0.48, alpha: 1)
         let valueColor: NSColor
 
         switch snapshot.state {
         case .idle:
             prefix = "状态 "
             value = "待命中 · 随时开工"
-            valueColor = StardewTheme.cardTextWarm
+            valueColor = NSColor(calibratedWhite: 0.62, alpha: 1)
         case .thinking:
             if let tool = friendlyTool {
                 prefix = "上步 "
@@ -1305,19 +1314,19 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
                 prefix = "思考 "
                 value = "梳理思路中..."
             }
-            valueColor = NSColor(calibratedRed: 0.96, green: 0.86, blue: 0.62, alpha: 1)
+            valueColor = NSColor(calibratedRed: 0.84, green: 0.78, blue: 1.0, alpha: 1)
         case .working:
             prefix = "正在 "
             value = friendlyTool ?? "执行任务中..."
-            valueColor = StardewTheme.parchmentHi
+            valueColor = NSColor(calibratedWhite: 0.94, alpha: 1)
         case .done:
             prefix = "完成 "
             value = friendlyTool ?? "本轮任务已结束"
-            valueColor = StardewTheme.greenLeafHi
+            valueColor = NSColor(calibratedRed: 0.64, green: 0.96, blue: 0.78, alpha: 1)
         case .error:
             prefix = "异常 "
             value = friendlyTool ?? "执行中断"
-            valueColor = StardewTheme.heartHi
+            valueColor = NSColor(calibratedRed: 1.0, green: 0.62, blue: 0.64, alpha: 1)
         }
 
         let combined = prefix + value
