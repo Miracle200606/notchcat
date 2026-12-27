@@ -455,6 +455,38 @@ final class CatView: NSView {
         drawPixel(ctx, ox: ox, oy: oy, px: px, x: nl + 2, y: y + 1, color: mouth)
     }
 
+    private static let pixelEyeSclera: [String] = [
+        ".EEEEEE.",
+        "EEEEEEEE",
+        "EEEEEEEE",
+        "EEEEEEEE",
+        "EEEEEEEE",
+        "EEEEEEEE",
+        "EEEEEEEE",
+        ".EEEEEE.",
+    ]
+
+    private static let pixelEyeIrisNormal: [String] = [
+        ".IIII.",
+        "IWWPPI",
+        "IWWPPI",
+        "IIPPPI",
+        "IIPPPI",
+        "ILLLWI",
+        ".LLLL.",
+    ]
+
+    // Slightly dilated dark pixel pupil when excited (working or listening to music!)
+    private static let pixelEyeIrisExcited: [String] = [
+        ".IIII.",
+        "IWWPPI",
+        "IWWPPI",
+        "IPPPPI",
+        "IPPPPI",
+        "ILLLWI",
+        ".LLLL.",
+    ]
+
     private func drawJewelEyes(
         _ ctx: CGContext,
         ox: CGFloat,
@@ -467,7 +499,7 @@ final class CatView: NSView {
         let eyes = [(x: 5, y: 8), (x: 13, y: 8)]
         let eyeWhite = Self.propColors["E"]!
 
-        // Joyful `^ ^` smiling eyes on `.done` OR when being petted!
+        // Joyful `^ ^` pixel smiling eyes on `.done` OR when being petted!
         if state == .done || isPettingHappy {
             for o in eyes {
                 drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x, y: o.y + 2, color: spec.eyeLine)
@@ -478,7 +510,7 @@ final class CatView: NSView {
             return
         }
 
-        // Crisp `> <` startled eyes on `.error`
+        // Crisp `> <` pixel startled eyes on `.error`
         if state == .error {
             for (idx, o) in eyes.enumerated() {
                 if idx == 0 {
@@ -494,90 +526,63 @@ final class CatView: NSView {
             return
         }
 
-        // Upgraded layered jewel eyes (breed-specific iris + warm crescent glow + glossy cat pupil + dual sparkles!)
-        // Enable silky anti-aliasing ONLY for the rounded eye gems when expanded (`reveal > 0.25`) so the
-        // fur stays crisp pixel art while the expanded eyes look rich, expressive, and alive!
-        let smoothGems = reveal > 0.25
+        // 100% pure zero-antialiasing pixel-art eyes on an 8×8 sub-pixel grid (sub = 0.5 art px = 2pt = 4 Retina px).
+        // Zero smooth vector curves, zero anti-aliased blur — razor-sharp GBA/Stardew pixel craft!
+        let sub = px * 0.5
         let effectiveGazeX = gazeX
         let effectiveGazeY: CGFloat = state == .thinking ? min(1.0, gazeY + 0.30) : gazeY
-        let excitedDilate: CGFloat = (state == .working || isMusicPlaying) ? 0.18 : 0.0
+        let irisGrid = (state == .working || isMusicPlaying) ? Self.pixelEyeIrisExcited : Self.pixelEyeIrisNormal
 
-        ctx.saveGState()
-        ctx.setAllowsAntialiasing(smoothGems)
-        ctx.setShouldAntialias(smoothGems)
+        // Quantize iris gaze offset strictly to integer 1pt (0.5 sub-pixel) steps -> fluid tracking, razor-sharp edges!
+        let irisShiftX = ((effectiveGazeX + 1.0) * sub).rounded() // 0..2*sub (0..4pt)
+        let irisShiftY = ((1.0 - effectiveGazeY) * 0.5 * sub).rounded() // 0..1*sub (0..2pt)
+        let blinkRows = Int((blinkProgress * 8.0).rounded())
 
-        for (idx, o) in eyes.enumerated() {
+        for o in eyes {
             let sx = ox + CGFloat(o.x) * px
             let sy = oy + CGFloat(o.y) * px
-            let sw = 4.0 * px
-            let sh = 4.0 * px
 
-            // 1. Soft rounded white sclera
-            let scleraRect = CGRect(x: sx, y: sy, width: sw, height: sh)
-            let scleraRadius = smoothGems ? (px * 0.95) : (px * 0.5)
+            // 1. Crisp 8×8 pixel-rounded white sclera
             ctx.setFillColor(eyeWhite)
-            ctx.addPath(CGPath(roundedRect: scleraRect, cornerWidth: scleraRadius, cornerHeight: scleraRadius, transform: nil))
-            ctx.fillPath()
-
-            // 2. Breed-colored jewel iris gliding smoothly inside sclera (snapped to 0.5pt Retina pixel!)
-            let iw = (3.1 * px).rounded()
-            let ih = (3.3 * px).rounded()
-            let maxOffX = (sw - iw) * 0.5
-            let maxOffY = (sh - ih) * 0.5
-            let ix = ((sx + maxOffX + effectiveGazeX * maxOffX) * 2.0).rounded() / 2.0
-            let iy = ((sy + maxOffY - effectiveGazeY * maxOffY) * 2.0).rounded() / 2.0
-
-            let irisRect = CGRect(x: ix, y: iy, width: iw, height: ih)
-            let irisRadius = smoothGems ? (px * 1.15) : (px * 0.65)
-            ctx.setFillColor(spec.iris)
-            ctx.addPath(CGPath(roundedRect: irisRect, cornerWidth: irisRadius, cornerHeight: irisRadius, transform: nil))
-            ctx.fillPath()
-
-            // 3. Soft lower crescent glow inside iris
-            let glowRect = CGRect(x: ix + px * 0.45, y: iy + ih - px * 0.80, width: iw - px * 0.90, height: px * 0.55)
-            ctx.setFillColor(spec.irisLight)
-            ctx.addPath(CGPath(roundedRect: glowRect, cornerWidth: px * 0.25, cornerHeight: px * 0.25, transform: nil))
-            ctx.fillPath()
-
-            // 4. Glossy dark feline oval pupil (slightly dilates when excited/working/vibing!)
-            let pw = ((1.80 + excitedDilate) * px).rounded()
-            let ph = ((2.25 + excitedDilate * 0.6) * px).rounded()
-            let pxX = ((ix + (iw - pw) * 0.5 + effectiveGazeX * px * 0.22) * 2.0).rounded() / 2.0
-            let pxY = ((iy + (ih - ph) * 0.5 - px * 0.08 - effectiveGazeY * px * 0.14) * 2.0).rounded() / 2.0
-            let pupilRect = CGRect(x: pxX, y: pxY, width: pw, height: ph)
-            let pupilRadius = smoothGems ? (pw * 0.46) : (px * 0.4)
-            ctx.setFillColor(spec.pupil)
-            ctx.addPath(CGPath(roundedRect: pupilRect, cornerWidth: pupilRadius, cornerHeight: pupilRadius, transform: nil))
-            ctx.fillPath()
-
-            // 5. Crisp dual catchlights locked rigidly to iris
-            let hi1 = ((1.05 * px) * 2.0).rounded() / 2.0
-            let hi2 = ((0.50 * px) * 2.0).rounded() / 2.0
-            ctx.setFillColor(eyeWhite)
-            let hi1Rect = CGRect(x: ix + px * 0.30, y: iy + px * 0.30, width: hi1, height: hi1)
-            ctx.addPath(CGPath(roundedRect: hi1Rect, cornerWidth: hi1 * 0.35, cornerHeight: hi1 * 0.35, transform: nil))
-            ctx.fillPath()
-            ctx.fill(CGRect(x: ix + iw - hi2 - px * 0.45, y: iy + ih - hi2 - px * 0.65, width: hi2, height: hi2))
-
-            // 6. Subtle cute outer eyelash flick in expanded card
-            if smoothGems {
-                let lashX = idx == 0 ? (sx - px * 0.45) : (sx + sw)
-                ctx.setFillColor(spec.eyeLine)
-                ctx.fill(CGRect(x: lashX, y: sy + px * 0.25, width: px * 0.45, height: px * 0.45))
+            for (ry, row) in Self.pixelEyeSclera.enumerated() {
+                for (cx, ch) in row.enumerated() where ch == "E" {
+                    ctx.fill(CGRect(x: sx + CGFloat(cx) * sub, y: sy + CGFloat(ry) * sub, width: sub, height: sub))
+                }
             }
 
-            // 7. Smooth continuous eyelid curtain when blinking!
-            if blinkProgress > 0.02 {
-                let lidH = ((sh * blinkProgress) * 2.0).rounded() / 2.0
-                ctx.setFillColor(spec.lidColor)
-                ctx.fill(CGRect(x: sx, y: sy, width: sw, height: lidH))
-                let lashLineH = max(1.0, (px * 0.5).rounded())
-                ctx.setFillColor(spec.eyeLine)
-                ctx.fill(CGRect(x: sx, y: sy + lidH - lashLineH, width: sw, height: lashLineH))
+            // 2. Crisp 6×7 breed-colored pixel iris + lower crescent glow + dark pixel pupil + dual pixel sparkles
+            for (ry, row) in irisGrid.enumerated() {
+                for (cx, ch) in row.enumerated() {
+                    let col: CGColor
+                    switch ch {
+                    case "I": col = spec.iris
+                    case "L": col = spec.irisLight
+                    case "P": col = spec.pupil
+                    case "W": col = eyeWhite
+                    default: continue
+                    }
+                    ctx.setFillColor(col)
+                    ctx.fill(CGRect(
+                        x: sx + irisShiftX + CGFloat(cx) * sub,
+                        y: sy + irisShiftY + CGFloat(ry) * sub,
+                        width: sub,
+                        height: sub
+                    ))
+                }
+            }
+
+            // 3. Stepped pixel eyelid curtain when blinking (strictly aligned to the 8×8 pixel grid!)
+            if blinkRows > 0 {
+                let clampedRows = min(8, blinkRows)
+                for ry in 0..<clampedRows {
+                    let rowCol = (ry == clampedRows - 1) ? spec.eyeLine : spec.lidColor
+                    ctx.setFillColor(rowCol)
+                    for (cx, ch) in Self.pixelEyeSclera[ry].enumerated() where ch == "E" {
+                        ctx.fill(CGRect(x: sx + CGFloat(cx) * sub, y: sy + CGFloat(ry) * sub, width: sub, height: sub))
+                    }
+                }
             }
         }
-
-        ctx.restoreGState()
     }
 
     private func drawPixel(_ ctx: CGContext, ox: CGFloat, oy: CGFloat, px: CGFloat, x: Int, y: Int, color: CGColor) {
