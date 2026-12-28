@@ -1,5 +1,64 @@
 import AppKit
+import CFNetwork
 import Foundation
+
+/// User preference for which quota rolling window (`5h` vs `7d`) the primary HUD bar displays.
+enum QuotaWindowPreference: String, CaseIterable {
+    case fiveHour = "5h"
+    case sevenDay = "7d"
+
+    private static let defaultsKey = "NotchCatQuotaWindowPrefV1"
+
+    static var saved: QuotaWindowPreference {
+        get {
+            if let raw = UserDefaults.standard.string(forKey: defaultsKey),
+               let pref = QuotaWindowPreference(rawValue: raw) {
+                return pref
+            }
+            return .fiveHour
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: defaultsKey)
+        }
+    }
+
+    var menuTitle: String {
+        switch self {
+        case .fiveHour: return "5 小时额度"
+        case .sevenDay: return "7 天额度"
+        }
+    }
+}
+
+/// Parsed live subscription quota snapshot returned by official `agy usage --json`.
+struct AntigravityQuotaSample: Equatable {
+    struct Bucket: Equatable {
+        let id: String
+        let groupName: String
+        let window: String            // "5h" | "weekly" | ...
+        let remainingFraction: Double // 0.0...1.0
+        let resetTime: Date?
+
+        var remainingPercent: Int {
+            Int(max(0, min(100, (remainingFraction * 100.0).rounded())))
+        }
+    }
+
+    var geminiFiveHour: Bucket?
+    var geminiWeekly: Bucket?
+    var thirdPartyFiveHour: Bucket?
+    var thirdPartyWeekly: Bucket?
+    var updatedAt: Date
+
+    func primaryBucket(preferring window: QuotaWindowPreference) -> Bucket? {
+        switch window {
+        case .fiveHour:
+            return geminiFiveHour ?? geminiWeekly ?? thirdPartyFiveHour ?? thirdPartyWeekly
+        case .sevenDay:
+            return geminiWeekly ?? geminiFiveHour ?? thirdPartyWeekly ?? thirdPartyFiveHour
+        }
+    }
+}
 
 /// Parsed live usage sample from Codex rollout `token_count` records or official `codex app-server`.
 struct CodexUsageSample: Equatable {
@@ -46,31 +105,54 @@ struct AgentQuotaDisplay: Equatable {
 }
 
 /// Tracks real, verified local usage & quota telemetry without fabricating numbers:
+/// - **Antigravity**: Official subscription 5h / weekly remaining quota via `agy usage --json`
+///   (strictly throttled, proxy-propagated, zero workspace scan, gated by user network policy),
+///   smoothly falling back to persisted local daily turn count & duration (`今日 N轮 · Xm`).
 /// - **Codex**: Official 5h/7d remaining quota (via `token_count.rate_limits` or `codex app-server`
 ///   `account/rateLimits/read`), automatically falling back to real live context window remaining %
 ///   (`CTX %`) when using custom API providers.
-/// - **Antigravity**: Persisted local daily turn count & cumulative active duration (`今日 N轮 · Xm`).
 final class AgentQuotaTracker {
     var onChange: (() -> Void)?
+    /// Gate for any outbound CLI quota fetch (wired to user's zero-network / auto-check preference).
+    var networkAllowed: () -> Bool = { true }
 
     private static let agyStatsKey = "NotchCatAgyDailyStatsV1"
     private static let appServerMinInterval: TimeInterval = 300.0
     private static let appServerAuthBackoff: TimeInterval = 900.0
+    private static let agyMinInterval: TimeInterval = 300.0
+    private static let agyPostTurnMinInterval: TimeInterval = 60.0
+    private static let agyErrorBackoff: TimeInterval = 600.0
 
     private var codexUsage: CodexUsageSample?
     private var lastAppServerFetchAt: Date = .distantPast
     private var appServerAuthMissingAt: Date?
     private var appServerInFlight = false
 
+    private var agyQuota: AntigravityQuotaSample?
+    private var lastAgyFetchAt: Date = .distantPast
+    private var agyErrorAt: Date?
+    private var agyFetchInFlight = false
+
     private var agyDayKey: String
     private var agyTurnsToday: Int = 0
     private var agySecondsToday: Double = 0
+
+    var preferredWindow: QuotaWindowPreference {
+        didSet {
+            guard preferredWindow != oldValue else { return }
+            if persistStats {
+                QuotaWindowPreference.saved = preferredWindow
+            }
+            onChange?()
+        }
+    }
 
     private let persistStats: Bool
 
     init(persistStats: Bool = true) {
         self.persistStats = persistStats
         self.agyDayKey = Self.todayKey()
+        self.preferredWindow = persistStats ? QuotaWindowPreference.saved : .fiveHour
         if persistStats {
             loadAgyDailyStats()
         }
@@ -113,9 +195,67 @@ final class AgentQuotaTracker {
         }
     }
 
+    /// Returns the live remaining percentage for a specific rolling window (for right-click menu labels).
+    func remainingPercent(for source: AgentSource, window: QuotaWindowPreference) -> Int? {
+        switch source {
+        case .antigravity:
+            guard let q = agyQuota else { return nil }
+            let bucket = (window == .fiveHour)
+                ? (q.geminiFiveHour ?? q.thirdPartyFiveHour)
+                : (q.geminiWeekly ?? q.thirdPartyWeekly)
+            return bucket?.remainingPercent
+        case .codex:
+            guard let u = codexUsage else { return nil }
+            let win = (window == .fiveHour) ? u.fiveHour : u.sevenDay
+            return win?.remainingPercent
+        }
+    }
+
+    func updateAntigravityQuota(_ sample: AntigravityQuotaSample) {
+        guard sample != agyQuota else { return }
+        agyQuota = sample
+        onChange?()
+    }
+
+    /// Opportunistically queries official `agy usage --json` in the background.
+    /// - Strictly gated by `networkAllowed()` (zero outbound traffic when offline mode is enabled).
+    /// - Propagates active macOS system proxy (`HTTP_PROXY`/`HTTPS_PROXY`/`socks5h://`) to prevent
+    ///   proxy/DNS leakage from Go CLI child processes launched by a GUI app.
+    /// - Runs in `NSTemporaryDirectory()` so `agy` never scans workspace files or sends repo context.
+    func refreshAntigravityQuotaIfNeeded(afterTurn: Bool = false) {
+        guard networkAllowed() else { return }
+        guard !agyFetchInFlight else { return }
+        let now = Date()
+        if let errAt = agyErrorAt, now.timeIntervalSince(errAt) < Self.agyErrorBackoff {
+            return
+        }
+        let minInterval = afterTurn ? Self.agyPostTurnMinInterval : Self.agyMinInterval
+        if now.timeIntervalSince(lastAgyFetchAt) < minInterval {
+            return
+        }
+        guard let agyPath = Self.findAgyExecutable() else { return }
+
+        agyFetchInFlight = true
+        lastAgyFetchAt = now
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let sample = Self.fetchAgyUsage(agyPath: agyPath)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.agyFetchInFlight = false
+                if let sample {
+                    self.agyErrorAt = nil
+                    self.updateAntigravityQuota(sample)
+                } else {
+                    self.agyErrorAt = Date()
+                }
+            }
+        }
+    }
+
     /// Opportunistically queries official `codex app-server` `account/rateLimits/read` in the background
-    /// (throttled and silent on custom providers that don't use OpenAI account auth).
+    /// (throttled, proxy-safe, gated by `networkAllowed()`, silent on custom providers).
     func refreshCodexPlanQuotaIfNeeded() {
+        guard networkAllowed() else { return }
         guard !appServerInFlight else { return }
         let now = Date()
         if let authFail = appServerAuthMissingAt, now.timeIntervalSince(authFail) < Self.appServerAuthBackoff {
@@ -150,33 +290,43 @@ final class AgentQuotaTracker {
 
     private func codexDisplay() -> AgentQuotaDisplay {
         if let usage = codexUsage {
-            // Priority 1: Official OpenAI ChatGPT / Codex 5h/7d remaining quota
-            if let fiveH = usage.fiveHour ?? usage.sevenDay {
-                let isFive = (usage.fiveHour != nil)
-                let remPct = fiveH.remainingPercent
+            // Priority 1: Official OpenAI ChatGPT / Codex 5h/7d remaining quota (respects user window pref)
+            let chosen: (badge: String, window: CodexUsageSample.PlanWindow)?
+            switch preferredWindow {
+            case .fiveHour:
+                if let w = usage.fiveHour { chosen = ("5h", w) }
+                else if let w = usage.sevenDay { chosen = ("7d", w) }
+                else { chosen = nil }
+            case .sevenDay:
+                if let w = usage.sevenDay { chosen = ("7d", w) }
+                else if let w = usage.fiveHour { chosen = ("5h", w) }
+                else { chosen = nil }
+            }
+            if let chosen {
+                let remPct = chosen.window.remainingPercent
                 let ratio = Double(remPct) / 100.0
                 let tone: AgentQuotaDisplay.Tone
                 if remPct >= 50 { tone = .ok }
                 else if remPct >= 20 { tone = .warn }
                 else { tone = .danger }
 
-                var tipParts: [String] = []
+                var lines: [String] = []
                 if let w5 = usage.fiveHour {
-                    tipParts.append("5h 剩余 \(w5.remainingPercent)%\(Self.formatResetSuffix(w5.resetsAt))")
+                    lines.append("Codex 5h：剩 \(w5.remainingPercent)%\(Self.formatResetSuffix(w5.resetsAt))")
                 }
                 if let w7 = usage.sevenDay {
-                    tipParts.append("7d 剩余 \(w7.remainingPercent)%\(Self.formatResetSuffix(w7.resetsAt))")
+                    lines.append("Codex 7d：剩 \(w7.remainingPercent)%\(Self.formatResetSuffix(w7.resetsAt))")
                 }
                 if let used = usage.lastTurnTokens, let cap = usage.contextWindow, cap > 0 {
-                    tipParts.append("上下文 \(Self.formatTokens(used))/\(Self.formatTokens(cap))")
+                    lines.append("上下文：\(Self.formatTokens(used)) / \(Self.formatTokens(cap))")
                 }
                 return AgentQuotaDisplay(
-                    badgeText: isFive ? "5h" : "7d",
+                    badgeText: chosen.badge,
                     valueText: "\(remPct)%",
                     fillRatio: ratio,
                     blockCount: 10,
                     tone: tone,
-                    tooltip: "Codex 额度：" + tipParts.joined(separator: " · ")
+                    tooltip: lines.joined(separator: "\n")
                 )
             }
 
@@ -219,6 +369,44 @@ final class AgentQuotaTracker {
     private func antigravityDisplay() -> AgentQuotaDisplay {
         let turns = agyTurnsToday
         let durText = Self.formatShortDuration(agySecondsToday)
+
+        if let quota = agyQuota, let primary = quota.primaryBucket(preferring: preferredWindow) {
+            let remPct = primary.remainingPercent
+            let ratio = max(0.0, min(1.0, primary.remainingFraction))
+            let tone: AgentQuotaDisplay.Tone
+            if remPct >= 50 { tone = .ok }
+            else if remPct >= 20 { tone = .warn }
+            else { tone = .danger }
+
+            let badge = (primary.window == "5h") ? "5h" : "7d"
+
+            var lines: [String] = []
+            if let g5 = quota.geminiFiveHour {
+                lines.append("Gemini 5h：剩 \(g5.remainingPercent)%\(Self.formatResetSuffix(g5.resetTime))")
+            }
+            if let gw = quota.geminiWeekly {
+                lines.append("Gemini 7d：剩 \(gw.remainingPercent)%\(Self.formatResetSuffix(gw.resetTime))")
+            }
+            if let t5 = quota.thirdPartyFiveHour {
+                lines.append("Claude/GPT 5h：剩 \(t5.remainingPercent)%\(Self.formatResetSuffix(t5.resetTime))")
+            }
+            if let tw = quota.thirdPartyWeekly {
+                lines.append("Claude/GPT 7d：剩 \(tw.remainingPercent)%\(Self.formatResetSuffix(tw.resetTime))")
+            }
+            if turns > 0 {
+                lines.append("今日对话：\(turns) 轮 · 累计 \(Self.formatLongDuration(agySecondsToday))")
+            }
+
+            return AgentQuotaDisplay(
+                badgeText: badge,
+                valueText: "\(remPct)%",
+                fillRatio: ratio,
+                blockCount: 10,
+                tone: tone,
+                tooltip: lines.joined(separator: "\n")
+            )
+        }
+
         let value = turns > 0 ? "\(turns)轮 \(durText)" : "0轮"
         // Soft visual progress meter (caps nicely at 10 turns/day for full bar)
         let ratio = min(1.0, Double(turns) / 10.0)
@@ -233,6 +421,158 @@ final class AgentQuotaTracker {
             tone: turns > 0 ? .accent : .muted,
             tooltip: tip
         )
+    }
+
+    // MARK: - Official `agy usage --json` Quota Query
+
+    static func parseAgyUsageJSON(_ data: Data, now: Date = Date()) -> AntigravityQuotaSample? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (root["status"] as? String)?.uppercased() == "SUCCESS",
+              let command = root["command"] as? [String: Any],
+              let cmdData = command["data"] as? [String: Any],
+              let groups = cmdData["groups"] as? [[String: Any]] else {
+            return nil
+        }
+
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoPlain = ISO8601DateFormatter()
+        isoPlain.formatOptions = [.withInternetDateTime]
+
+        var sample = AntigravityQuotaSample(updatedAt: now)
+        var hasAny = false
+
+        for group in groups {
+            let groupName = (group["name"] as? String) ?? ""
+            let lowerGroup = groupName.lowercased()
+            let isGeminiGroup = lowerGroup.contains("gemini")
+            guard let buckets = group["buckets"] as? [[String: Any]] else { continue }
+
+            for b in buckets {
+                guard let fracNum = b["remaining_fraction"] as? NSNumber else { continue }
+                let id = (b["id"] as? String) ?? ""
+                let window = ((b["window"] as? String) ?? "").lowercased()
+                let resetStr = b["reset_time"] as? String
+                let resetDate = resetStr.flatMap { isoFrac.date(from: $0) ?? isoPlain.date(from: $0) }
+                let bucket = AntigravityQuotaSample.Bucket(
+                    id: id,
+                    groupName: groupName,
+                    window: window,
+                    remainingFraction: max(0.0, min(1.0, fracNum.doubleValue)),
+                    resetTime: resetDate
+                )
+
+                if id == "gemini-5h" || (isGeminiGroup && window == "5h") {
+                    sample.geminiFiveHour = bucket
+                    hasAny = true
+                } else if id == "gemini-weekly" || (isGeminiGroup && window == "weekly") {
+                    sample.geminiWeekly = bucket
+                    hasAny = true
+                } else if id == "3p-5h" || (!isGeminiGroup && window == "5h") {
+                    sample.thirdPartyFiveHour = bucket
+                    hasAny = true
+                } else if id == "3p-weekly" || (!isGeminiGroup && window == "weekly") {
+                    sample.thirdPartyWeekly = bucket
+                    hasAny = true
+                }
+            }
+        }
+
+        return hasAny ? sample : nil
+    }
+
+    private static func findAgyExecutable() -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "\(home)/.local/bin/agy",
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// Builds a proxy-safe environment for child CLI processes launched from a GUI app:
+    /// preserves any explicit `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` env vars; otherwise propagates
+    /// active macOS System Proxy settings (`CFNetworkCopySystemProxySettings`, using `socks5h://` so
+    /// DNS resolution also stays inside SOCKS5 and never leaks direct queries).
+    static func proxySafeEnvironment(base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+        var env = base
+        let proxyKeys = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        let hasExplicitProxy = proxyKeys.contains { !(env[$0] ?? "").trimmingCharacters(in: .whitespaces).isEmpty }
+        guard !hasExplicitProxy,
+              let sys = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+            return env
+        }
+
+        if (sys[kCFNetworkProxiesHTTPEnable as String] as? Int) == 1,
+           let host = sys[kCFNetworkProxiesHTTPProxy as String] as? String, !host.isEmpty,
+           let port = sys[kCFNetworkProxiesHTTPPort as String] as? Int, port > 0 {
+            let url = "http://\(host):\(port)"
+            env["HTTP_PROXY"] = url
+            env["http_proxy"] = url
+        }
+
+        if (sys[kCFNetworkProxiesHTTPSEnable as String] as? Int) == 1,
+           let host = sys[kCFNetworkProxiesHTTPSProxy as String] as? String, !host.isEmpty,
+           let port = sys[kCFNetworkProxiesHTTPSPort as String] as? Int, port > 0 {
+            let url = "http://\(host):\(port)"
+            env["HTTPS_PROXY"] = url
+            env["https_proxy"] = url
+        }
+
+        if (sys[kCFNetworkProxiesSOCKSEnable as String] as? Int) == 1,
+           let host = sys[kCFNetworkProxiesSOCKSProxy as String] as? String, !host.isEmpty,
+           let port = sys[kCFNetworkProxiesSOCKSPort as String] as? Int, port > 0 {
+            // Use socks5h:// so DNS resolution is also proxied (zero DNS leak).
+            let socksURL = "socks5h://\(host):\(port)"
+            env["ALL_PROXY"] = socksURL
+            env["all_proxy"] = socksURL
+            if env["HTTPS_PROXY"] == nil {
+                env["HTTPS_PROXY"] = socksURL
+                env["https_proxy"] = socksURL
+            }
+            if env["HTTP_PROXY"] == nil {
+                env["HTTP_PROXY"] = socksURL
+                env["http_proxy"] = socksURL
+            }
+        }
+
+        if let exceptions = sys[kCFNetworkProxiesExceptionsList as String] as? [String], !exceptions.isEmpty {
+            let joined = exceptions.joined(separator: ",")
+            if env["NO_PROXY"] == nil { env["NO_PROXY"] = joined }
+            if env["no_proxy"] == nil { env["no_proxy"] = joined }
+        }
+
+        return env
+    }
+
+    private static func fetchAgyUsage(agyPath: String) -> AntigravityQuotaSample? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: agyPath)
+        process.arguments = ["usage", "--json"]
+        // Isolate cwd to temp dir so `agy` never scans workspace files or loads repo metadata.
+        process.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        process.environment = proxySafeEnvironment()
+        let output = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        defer { if process.isRunning { process.terminate() } }
+
+        let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10.0, execute: timeout)
+        defer { timeout.cancel() }
+
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0, !data.isEmpty else { return nil }
+        return parseAgyUsageJSON(data)
     }
 
     // MARK: - Rollout `token_count` Parser
@@ -307,6 +647,8 @@ final class AgentQuotaTracker {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: codexPath)
         process.arguments = ["app-server"]
+        process.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        process.environment = proxySafeEnvironment()
         let input = Pipe()
         let output = Pipe()
         process.standardInput = input
@@ -527,5 +869,187 @@ final class PixelQuotaBarView: NSView {
             }
         }
         ctx.restoreGState()
+    }
+}
+
+/// Custom dark-pixel floating HUD tooltip for `.nonactivatingPanel` windows (where native AppKit
+/// `NSView.toolTip` is suppressed because NotchCat is a non-activating background accessory app).
+final class PixelQuotaTooltipPanel {
+    private final class ContentView: NSView {
+        var lines: [String] = [] {
+            didSet { needsDisplay = true }
+        }
+        var activePrefix: String = "" {
+            didSet { needsDisplay = true }
+        }
+
+        override var isOpaque: Bool { false }
+
+        static func measure(lines: [String]) -> NSSize {
+            PixelFont.registerIfNeeded()
+            let font = PixelFont.ofSize(11)
+            let attrs: [NSAttributedString.Key: Any] = [.font: font]
+            var maxW: CGFloat = 0
+            for line in lines {
+                let w = ceil((line as NSString).size(withAttributes: attrs).width)
+                if w > maxW { maxW = w }
+            }
+            let padX: CGFloat = 10
+            let padY: CGFloat = 8
+            let lineH: CGFloat = 15
+            let gapY: CGFloat = 2
+            let totalH = padY * 2 + CGFloat(lines.count) * lineH + CGFloat(max(0, lines.count - 1)) * gapY
+            return NSSize(width: max(120, maxW + padX * 2), height: max(30, totalH))
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            PixelFont.registerIfNeeded()
+            DarkPixelTheme.drawSteppedBox(
+                in: bounds,
+                pixelRadius: 5,
+                fill: NSColor(calibratedWhite: 0.075, alpha: 0.98),
+                border: NSColor(calibratedWhite: 0.24, alpha: 1.0),
+                topHighlight: NSColor(calibratedWhite: 0.16, alpha: 1.0),
+                bottomShade: NSColor(calibratedWhite: 0.025, alpha: 1.0),
+                showRivets: false
+            )
+
+            let font = PixelFont.ofSize(11)
+            let padX: CGFloat = 10
+            let padY: CGFloat = 8
+            let lineH: CGFloat = 15
+            let gapY: CGFloat = 2
+            let totalCount = lines.count
+
+            for (idx, line) in lines.enumerated() {
+                let isDaily = line.hasPrefix("今日") || line.hasPrefix("上下文")
+                let isActive = !activePrefix.isEmpty && line.contains(activePrefix) && idx < 2
+                let color: NSColor
+                if isActive {
+                    color = NSColor(calibratedWhite: 0.96, alpha: 1.0)
+                } else if isDaily {
+                    color = NSColor(calibratedWhite: 0.58, alpha: 1.0)
+                } else {
+                    color = NSColor(calibratedWhite: 0.80, alpha: 1.0)
+                }
+                let attr = NSAttributedString(string: line, attributes: [
+                    .font: font,
+                    .foregroundColor: color,
+                ])
+                let sz = attr.size()
+                // Non-flipped Y: index 0 is top line
+                let topFromTop = padY + CGFloat(idx) * (lineH + gapY)
+                let y = floor(bounds.height - topFromTop - lineH + (lineH - sz.height) / 2.0)
+                attr.draw(at: NSPoint(x: padX, y: y))
+            }
+            _ = totalCount
+        }
+    }
+
+    private let panel: NSPanel
+    private let contentView = ContentView()
+    private var showWork: DispatchWorkItem?
+    private var isHovered = false
+    private var isVisible = false
+    private var lastText: String = ""
+    private var lastAnchorRect: NSRect = .zero
+
+    init() {
+        let p = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 180, height: 48),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.backgroundColor = .clear
+        p.isOpaque = false
+        p.hasShadow = false
+        p.isFloatingPanel = true
+        p.worksWhenModal = true
+        p.ignoresMouseEvents = true
+        p.animationBehavior = .none
+        p.hidesOnDeactivate = false
+        p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 4)
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        p.contentView = contentView
+        self.panel = p
+    }
+
+    func update(hovered: Bool, text: String, activeBadge: String, anchorScreenRect: NSRect) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hovered, !trimmed.isEmpty else {
+            hide()
+            return
+        }
+
+        lastAnchorRect = anchorScreenRect
+        contentView.activePrefix = activeBadge
+
+        if isVisible {
+            if trimmed != lastText {
+                lastText = trimmed
+                layoutAndPresent(text: trimmed, anchorScreenRect: anchorScreenRect, animate: false)
+            }
+            return
+        }
+
+        if isHovered && trimmed == lastText {
+            return
+        }
+        isHovered = true
+        lastText = trimmed
+        showWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isHovered else { return }
+            self.layoutAndPresent(text: self.lastText, anchorScreenRect: self.lastAnchorRect, animate: true)
+        }
+        showWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+    }
+
+    func hide() {
+        showWork?.cancel()
+        showWork = nil
+        isHovered = false
+        guard isVisible else { return }
+        isVisible = false
+        panel.orderOut(nil)
+    }
+
+    private func layoutAndPresent(text: String, anchorScreenRect: NSRect, animate: Bool) {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        guard !lines.isEmpty else {
+            hide()
+            return
+        }
+        let size = ContentView.measure(lines: lines)
+        contentView.lines = lines
+        contentView.frame = NSRect(origin: .zero, size: size)
+
+        // Position cleanly directly below the quota bar, clamped inside the active screen
+        var x = floor(anchorScreenRect.midX - size.width / 2.0)
+        var y = floor(anchorScreenRect.minY - size.height - 6.0)
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: anchorScreenRect.midX, y: anchorScreenRect.midY)) }) ?? NSScreen.main {
+            let vf = screen.visibleFrame
+            x = max(vf.minX + 8, min(vf.maxX - size.width - 8, x))
+            if y < vf.minY + 8 {
+                y = floor(anchorScreenRect.maxY + 6.0)
+            }
+        }
+
+        panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
+        isVisible = true
+        if animate {
+            panel.alphaValue = 0.0
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1.0
+            }
+        } else {
+            panel.alphaValue = 1.0
+            panel.orderFrontRegardless()
+        }
     }
 }

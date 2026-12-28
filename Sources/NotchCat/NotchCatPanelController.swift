@@ -74,6 +74,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     private var suppressNextMenuCloseCollapse = false
 
     private let pixelMenu = PixelContextMenu()
+    private let quotaTooltip = PixelQuotaTooltipPanel()
     private var lastAppliedState: CatSessionState?
     private var lastAppliedSource: AgentSource?
     private var musicPhase: Double = 0
@@ -183,6 +184,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     }
 
     func shutdown() {
+        quotaTooltip.hide()
         pixelMenu.dismiss(animated: false)
         stopTimers()
         removeExpandedMonitors()
@@ -388,6 +390,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     private func setupMenu() {
         pixelMenu.onWillOpen = { [weak self] in
             guard let self else { return }
+            self.quotaTooltip.hide()
             self.isMenuOpen = true
             self.hoverCloseWork?.cancel(); self.hoverCloseWork = nil
             self.autoCloseWork?.cancel(); self.autoCloseWork = nil
@@ -487,6 +490,24 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             ) { [weak self] in
                 self?.store.setSelectionMode(.manual(.codex))
                 self?.refreshMenuState()
+            },
+            .divider,
+            .section(title: "额度周期", icon: .star),
+            .action(
+                id: "quota_5h",
+                title: quotaWindowMenuTitle(for: .fiveHour, source: snap.activeSource),
+                icon: .star,
+                checked: quotaTracker.preferredWindow == .fiveHour
+            ) { [weak self] in
+                self?.setQuotaWindow(.fiveHour)
+            },
+            .action(
+                id: "quota_7d",
+                title: quotaWindowMenuTitle(for: .sevenDay, source: snap.activeSource),
+                icon: .star,
+                checked: quotaTracker.preferredWindow == .sevenDay
+            ) { [weak self] in
+                self?.setQuotaWindow(.sevenDay)
             },
             .divider,
             .action(
@@ -1042,8 +1063,10 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             startElapsedTimer()
             updateElapsedText()
             refreshQuotaBar()
+            quotaTracker.refreshAntigravityQuotaIfNeeded()
             quotaTracker.refreshCodexPlanQuotaIfNeeded()
         } else {
+            quotaTooltip.hide()
             removeExpandedMonitors()
             stopElapsedTimer()
             openButton.resetVisualState()
@@ -1348,6 +1371,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
            prevSource == .antigravity,
            let prevState, prevState.isBusy, snapshot.state.isTerminal {
             quotaTracker.recordAntigravityTurn(duration: snapshot.lastTurnDuration)
+            quotaTracker.refreshAntigravityQuotaIfNeeded(afterTurn: true)
         }
 
         if snapshot.state != .idle {
@@ -1453,6 +1477,21 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
     private func refreshQuotaBar() {
         quotaBar.display = quotaTracker.display(for: store.snapshot.activeSource)
+        if pixelMenu.isOpen {
+            pixelMenu.updateEntries(buildPixelMenuEntries())
+        }
+    }
+
+    private func quotaWindowMenuTitle(for window: QuotaWindowPreference, source: AgentSource) -> String {
+        if let pct = quotaTracker.remainingPercent(for: source, window: window) {
+            return "\(window.menuTitle) · \(pct)%"
+        }
+        return window.menuTitle
+    }
+
+    private func setQuotaWindow(_ window: QuotaWindowPreference) {
+        quotaTracker.preferredWindow = window
+        refreshQuotaBar()
     }
 
     private func updateToolLabel(for snapshot: SessionSnapshot) {
@@ -1618,6 +1657,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             musicNextButton.setHovered(false)
             musicArtworkView.setHovered(false)
             updateBannerView.updateHover(pointInPanel: .zero, active: false)
+            quotaTooltip.hide()
             return
         }
         let ptInPanel = NSPoint(x: mouseScreen.x - panel.frame.origin.x, y: mouseScreen.y - panel.frame.origin.y)
@@ -1627,6 +1667,20 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         musicNextButton.setHovered(musicNextButton.bounds.contains(musicNextButton.convert(ptInPanel, from: nil)))
         musicArtworkView.setHovered(musicArtworkView.bounds.contains(musicArtworkView.convert(ptInPanel, from: nil)))
         updateBannerView.updateHover(pointInPanel: ptInPanel, active: isUpdateBannerVisible)
+
+        let hoveringQuota = !isMenuOpen && quotaBar.bounds.insetBy(dx: -2, dy: -3).contains(quotaBar.convert(ptInPanel, from: nil))
+        if hoveringQuota {
+            let barInWin = quotaBar.convert(quotaBar.bounds, to: nil)
+            let barOnScreen = panel.convertToScreen(barInWin)
+            quotaTooltip.update(
+                hovered: true,
+                text: quotaBar.display.tooltip,
+                activeBadge: quotaBar.display.badgeText,
+                anchorScreenRect: barOnScreen
+            )
+        } else {
+            quotaTooltip.hide()
+        }
     }
 
     func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
@@ -1861,5 +1915,9 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     @objc private func toggleAutoUpdate() {
         updateManager.isAutoCheckEnabled.toggle()
         refreshUpdateMenuState()
+        if updateManager.isAutoCheckEnabled {
+            quotaTracker.refreshAntigravityQuotaIfNeeded()
+            quotaTracker.refreshCodexPlanQuotaIfNeeded()
+        }
     }
 }

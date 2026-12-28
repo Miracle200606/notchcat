@@ -16,6 +16,7 @@ swiftc -O \
     -target arm64-apple-macos15.0 \
     -sdk "$SDK_PATH" \
     -framework AppKit \
+    -framework CFNetwork \
     "$ROOT_DIR"/Sources/NotchCat/*.swift \
     -o "$MACOS_DIR/NotchCat"
 

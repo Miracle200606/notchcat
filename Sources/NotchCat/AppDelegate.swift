@@ -33,11 +33,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let updater = UpdateManager()
         self.updateManager = updater
+        quotaTracker.networkAllowed = { [weak updater] in
+            updater?.isAutoCheckEnabled ?? false
+        }
         self.panelController = NotchCatPanelController(store: store, updateManager: updater, quotaTracker: quotaTracker)
 
         DispatchQueue.main.async { [weak self] in
             self?.updateManager?.notifyMainRunLoopReady()
             self?.updateManager?.start()
+            self?.quotaTracker.refreshAntigravityQuotaIfNeeded()
             self?.quotaTracker.refreshCodexPlanQuotaIfNeeded()
         }
     }
