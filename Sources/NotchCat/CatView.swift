@@ -42,6 +42,38 @@ final class CatView: NSView {
         }
     }
 
+    /// Active AI assistant shown as a miniature pixel enamel hairpin tucked on the cat's left ear.
+    var activeSource: AgentSource = .antigravity {
+        didSet {
+            if activeSource != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
+
+    /// True when the mini resting cat has been idle without mouse motion and should gently close its eyes.
+    var isSleeping: Bool = false {
+        didSet {
+            if isSleeping != oldValue {
+                if isSleeping {
+                    isBlinking = false
+                    blinkProgress = 0
+                } else {
+                    nextBlinkAt = ProcessInfo.processInfo.systemUptime + Double.random(in: 2.5...5.5)
+                }
+                needsDisplay = true
+            }
+        }
+    }
+
+    /// True once eyelids have fully settled shut and no transient animations remain (allows dropping timer to low-power nap).
+    var isFullyAsleep: Bool {
+        isSleeping && sleepLidProgress >= 0.995
+            && hopOffset == 0 && hopVelocity == 0
+            && petBlushLife == 0 && petHappyEyesLife == 0
+            && floatingHearts.isEmpty
+    }
+
     // Continuous smoothed eye gaze in [-1, 1] (x right, y up)
     private(set) var gazeX: CGFloat = 0
     private(set) var gazeY: CGFloat = 0
@@ -53,6 +85,7 @@ final class CatView: NSView {
     private var blinkStartedAt: TimeInterval = 0
     private var isBlinking = false
     private var blinkProgress: CGFloat = 0 // 0 = open, 1 = closed (smooth eyelid curtain!)
+    private var sleepLidProgress: CGFloat = 0 // 0 = awake, 1 = cozy resting closed eyes
     private static let blinkDuration: TimeInterval = 0.17
 
     private var hopOffset: CGFloat = 0
@@ -120,24 +153,46 @@ final class CatView: NSView {
     @discardableResult
     func step(dt: Double, now: TimeInterval) -> Bool {
         let clampedDt = min(max(dt, 0.001), 0.1)
+
+        // Smooth sleepy eyelid curtain: gently droops shut (~0.36s), wakes snappily (~0.16s).
+        let prevSleepLid = sleepLidProgress
+        let sleepTarget: CGFloat = isSleeping ? 1.0 : 0.0
+        if sleepLidProgress != sleepTarget {
+            let rate = isSleeping ? (1.0 / 0.36) : (1.0 / 0.16)
+            if sleepLidProgress < sleepTarget {
+                sleepLidProgress = min(1.0, sleepLidProgress + CGFloat(clampedDt * rate))
+            } else {
+                sleepLidProgress = max(0.0, sleepLidProgress - CGFloat(clampedDt * rate))
+            }
+        }
+        let sleepMoved = abs(sleepLidProgress - prevSleepLid) > 0.001
+
+        // Short-circuit completely while peacefully napping -> ZERO redraws & ZERO foreground waste!
+        if isFullyAsleep && state == .idle && !isMusicPlaying && !sleepMoved {
+            return false
+        }
+
         phase += clampedDt
 
         let speed = state == .working ? 16.0 : 12.0
         let k = CGFloat(1.0 - exp(-speed * clampedDt))
         let prevGX = gazeX
         let prevGY = gazeY
-        gazeX += (targetGazeX - gazeX) * k
-        gazeY += (targetGazeY - gazeY) * k
-        if abs(targetGazeX - gazeX) < 0.003 { gazeX = targetGazeX }
-        if abs(targetGazeY - gazeY) < 0.003 { gazeY = targetGazeY }
+        let effectiveTargetX: CGFloat = isSleeping ? 0 : targetGazeX
+        let effectiveTargetY: CGFloat = isSleeping ? -0.35 : targetGazeY
+        gazeX += (effectiveTargetX - gazeX) * k
+        gazeY += (effectiveTargetY - gazeY) * k
+        if abs(effectiveTargetX - gazeX) < 0.003 { gazeX = effectiveTargetX }
+        if abs(effectiveTargetY - gazeY) < 0.003 { gazeY = effectiveTargetY }
 
-        // Smooth continuous blink curve (0 -> 1 -> 0 over 0.17s)
+        // Smooth continuous blink curve (0 -> 1 -> 0 over 0.17s); disabled while sleeping/drowsy
         let prevBlink = blinkProgress
-        if !isBlinking && now >= nextBlinkAt && state != .done && state != .error && petHappyEyesLife <= 0 {
+        if !isSleeping && sleepLidProgress < 0.05 && !isBlinking && now >= nextBlinkAt
+            && state != .done && state != .error && petHappyEyesLife <= 0 {
             isBlinking = true
             blinkStartedAt = now
         }
-        if isBlinking {
+        if isBlinking && !isSleeping {
             let elapsed = now - blinkStartedAt
             if elapsed >= Self.blinkDuration {
                 isBlinking = false
@@ -148,6 +203,7 @@ final class CatView: NSView {
                 blinkProgress = CGFloat(sin(u * .pi))
             }
         } else {
+            isBlinking = false
             blinkProgress = 0
         }
 
@@ -177,7 +233,7 @@ final class CatView: NSView {
         let hasLoopAnim = (state == .working || state == .thinking || state == .done)
             || isMusicPlaying
             || (bodyReveal > 0.25 && state != .idle)
-        let active = moved || blinked || isBlinking || hopOffset > 0 || hopVelocity != 0
+        let active = moved || blinked || sleepMoved || isBlinking || hopOffset > 0 || hopVelocity != 0
             || petBlushLife > 0 || petHappyEyesLife > 0 || hadHearts || hasLoopAnim
         if active {
             needsDisplay = true
@@ -188,8 +244,8 @@ final class CatView: NSView {
     private static let propColors: [String: CGColor] = [
         "K": NSColor(calibratedRed: 0.26, green: 0.28, blue: 0.35, alpha: 1).cgColor,  // mini keyboard body
         "L": NSColor(calibratedRed: 0.64, green: 0.67, blue: 0.76, alpha: 1).cgColor,  // mini keyboard keycaps
-        "C": NSColor(calibratedRed: 0.96, green: 0.93, blue: 1.00, alpha: 1).cgColor,  // crisp lavender-white highlight
-        "T": NSColor(calibratedRed: 0.69, green: 0.54, blue: 1.00, alpha: 1).cgColor,  // vibrant lavender `?`
+        "C": NSColor(calibratedRed: 1.00, green: 0.96, blue: 0.78, alpha: 1).cgColor,  // crisp warm-yellow highlight
+        "T": NSColor(calibratedRed: 0.98, green: 0.78, blue: 0.24, alpha: 1).cgColor,  // vibrant golden-yellow `?`
         "N": NSColor(calibratedWhite: 0.92, alpha: 1).cgColor,                         // monochrome crisp white pixel `♪`
         "Q": NSColor(calibratedWhite: 0.62, alpha: 1).cgColor,                         // monochrome silver note shade
         "E": NSColor(calibratedRed: 1.00, green: 1.00, blue: 1.00, alpha: 1).cgColor,  // pure white sclera / sparkle
@@ -291,6 +347,12 @@ final class CatView: NSView {
         drawPixel(ctx, ox: ox, oy: oy, px: px, x: 1, y: 11, color: spec.whisker)
         drawPixel(ctx, ox: ox, oy: oy, px: px, x: 1, y: 13, color: spec.whisker)
         drawPixel(ctx, ox: ox, oy: oy, px: px, x: 20, y: 11, color: spec.whisker)
+
+        // Cute miniature AI logo enamel hairpin tucked onto the cat's left ear base (fades in as card expands)
+        let hairpinAlpha = max(0, min(1, (reveal - 0.30) / 0.45))
+        if hairpinAlpha > 0.01 {
+            drawAgentHairpin(ctx, ox: ox, oy: oy, px: px, alpha: hairpinAlpha)
+        }
 
         // Upgraded jewel-like 4×4 kawaii eyes (cols 5..8 & 13..16, rows 8..11)
         drawJewelEyes(ctx, ox: ox, oy: oy, px: px, spec: spec, reveal: reveal, isPettingHappy: isPettingHappy)
@@ -526,6 +588,17 @@ final class CatView: NSView {
             return
         }
 
+        // Cozy peaceful closed eyes (`︶ ︶` pixel sleeping lash) when resting in low-power nap!
+        if sleepLidProgress >= 0.92 {
+            for o in eyes {
+                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x, y: o.y + 2, color: spec.eyeLine)
+                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 1, y: o.y + 3, color: spec.eyeLine)
+                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 2, y: o.y + 3, color: spec.eyeLine)
+                drawPixel(ctx, ox: ox, oy: oy, px: px, x: o.x + 3, y: o.y + 2, color: spec.eyeLine)
+            }
+            return
+        }
+
         // 100% pure zero-antialiasing pixel-art eyes on an 8×8 sub-pixel grid (sub = 0.5 art px = 2pt = 4 Retina px).
         // Zero smooth vector curves, zero anti-aliased blur — razor-sharp GBA/Stardew pixel craft!
         let sub = px * 0.5
@@ -536,7 +609,8 @@ final class CatView: NSView {
         // Quantize iris gaze offset strictly to integer 1pt (0.5 sub-pixel) steps -> fluid tracking, razor-sharp edges!
         let irisShiftX = ((effectiveGazeX + 1.0) * sub).rounded() // 0..2*sub (0..4pt)
         let irisShiftY = ((1.0 - effectiveGazeY) * 0.5 * sub).rounded() // 0..1*sub (0..2pt)
-        let blinkRows = Int((blinkProgress * 8.0).rounded())
+        let effectiveLid = max(blinkProgress, sleepLidProgress)
+        let blinkRows = Int((effectiveLid * 8.0).rounded())
 
         for o in eyes {
             let sx = ox + CGFloat(o.x) * px
@@ -583,6 +657,150 @@ final class CatView: NSView {
                 }
             }
         }
+    }
+
+    /// Draws a borderless miniature pixel-art AI logo hairpin (true 4-quarter-circle 4-color Google Gemini
+    /// sparkle or refined 15×15 white-filled black OpenAI 6-petal blossom) clipped onto the cat's left temple/face
+    /// with a diagonal 45° silver hairpin clasp anchor.
+    private func drawAgentHairpin(_ ctx: CGContext, ox: CGFloat, oy: CGFloat, px: CGFloat, alpha: CGFloat) {
+        ctx.saveGState()
+        ctx.setAlpha(alpha)
+        ctx.setShouldAntialias(false)
+
+        // 1pt logical pixel unit (= 2×2 Retina pixels on canonical 96×84 cat rig)
+        let u: CGFloat = max(1.0, floor(px * 0.25))
+
+        // Nestled cleanly on the cat's left temple/upper face (clear of the left eye at y = 32pt)
+        let anchorX = floor(ox + 2.00 * px) // 8pt (aligned cleanly with left head contour)
+        let anchorY = floor(oy + 4.00 * px) // 16pt
+
+        func fillP(_ baseX: CGFloat, _ baseY: CGFloat, _ rx: CGFloat, _ ry: CGFloat, _ rw: CGFloat, _ rh: CGFloat, _ c: CGColor) {
+            ctx.setFillColor(c)
+            ctx.fill(CGRect(x: baseX + rx * u, y: baseY + ry * u, width: rw * u, height: rh * u))
+        }
+
+        switch activeSource {
+        case .antigravity:
+            // Authentic 15×15 Google Gemini concave 4-point sparkle (true 4-quarter-circle SVG curve,
+            // smooth saturated 4-color Google gradient with zero muddy center and zero icon box!)
+            let gx = anchorX + 0 * u
+            let gy = anchorY + 0 * u
+            let gemMask: [String] = [
+                ".......1.......",
+                ".......1.......",
+                "......111......",
+                "......111......",
+                ".....11111.....",
+                "....1111111....",
+                "..11111111111..",
+                "111111111111111",
+                "..11111111111..",
+                "....1111111....",
+                ".....11111.....",
+                "......111......",
+                "......111......",
+                ".......1.......",
+                ".......1.......",
+            ]
+            let shadowCol = NSColor(calibratedWhite: 0.0, alpha: 0.34).cgColor
+            for (r, row) in gemMask.enumerated() {
+                for (c, ch) in row.enumerated() where ch == "1" {
+                    fillP(gx, gy, CGFloat(c + 1), CGFloat(r + 1), 1, 1, shadowCol)
+                }
+            }
+            let stops: [(Double, (Double, Double, Double))] = [
+                (-180.0, (251, 188,   4)), // Google Yellow (left)
+                (-135.0, (245, 130,  22)), // Warm Orange bridge
+                ( -90.0, (234,  67,  53)), // Google Red (top)
+                ( -45.0, (124, 108, 240)), // Vivid Indigo-Blue bridge
+                (   0.0, ( 66, 133, 244)), // Google Blue (right)
+                (  45.0, ( 50, 152, 236)), // Sky Blue bridge
+                (  90.0, ( 52, 168,  83)), // Google Green (bottom)
+                ( 135.0, (148, 186,  38)), // Fresh Lime bridge
+                ( 180.0, (251, 188,   4)), // Google Yellow (left)
+            ]
+            let half = 7.5
+            for (r, row) in gemMask.enumerated() {
+                for (c, ch) in row.enumerated() where ch == "1" {
+                    let nx = (Double(c) + 0.5 - half) / half
+                    let ny = (Double(r) + 0.5 - half) / half
+                    let ang = atan2(ny, nx) * 180.0 / .pi
+                    var rgb: (Double, Double, Double) = (66, 133, 244)
+                    for i in 0..<(stops.count - 1) {
+                        let (a0, c0) = stops[i]
+                        let (a1, c1) = stops[i + 1]
+                        if ang >= a0 && ang <= a1 {
+                            let t = (ang - a0) / (a1 - a0)
+                            rgb = (
+                                c0.0 * (1 - t) + c1.0 * t,
+                                c0.1 * (1 - t) + c1.1 * t,
+                                c0.2 * (1 - t) + c1.2 * t
+                            )
+                            break
+                        }
+                    }
+                    // Luminous Google Blue center sheen so colors stay vivid with zero mud
+                    let dist = hypot(nx, ny)
+                    if dist < 0.42 {
+                        let w = (1.0 - dist / 0.42) * 0.72
+                        rgb = (
+                            rgb.0 * (1 - w) + 76.0 * w,
+                            rgb.1 * (1 - w) + 146.0 * w,
+                            rgb.2 * (1 - w) + 255.0 * w
+                        )
+                    }
+                    let col = NSColor(
+                        calibratedRed: CGFloat(rgb.0 / 255.0),
+                        green: CGFloat(rgb.1 / 255.0),
+                        blue: CGFloat(rgb.2 / 255.0),
+                        alpha: 1.0
+                    ).cgColor
+                    fillP(gx, gy, CGFloat(c), CGFloat(r), 1, 1, col)
+                }
+            }
+
+        case .codex:
+            // Refined 15×15 borderless OpenAI / ChatGPT 6-petal interwoven blossom:
+            // ZERO outer square icon box, crisp pure-white interior fill inside the black petals!
+            let cx = anchorX + 0 * u
+            let cy = anchorY + 0 * u
+            let gptGrid: [String] = [
+                ".....###.......",
+                "....#WWW####...",
+                "...#WW##WWWW#..",
+                ".###W##WW#WWW#.",
+                "##W#W#W#####W#.",
+                "#WW#W####WWW##.",
+                "#WW#W#WWW##WW##",
+                "#WW#W#WWW#W#WW#",
+                "##WW##WWW#W#WW#",
+                ".##WWW####W#WW#",
+                ".#W#####W#W#W##",
+                ".#WWW#WW##W###.",
+                "..#WWWW##WW#...",
+                "...####WWW#....",
+                ".......###.....",
+            ]
+            let ink   = NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.12, alpha: 1).cgColor
+            let white = NSColor(calibratedWhite: 0.99, alpha: 1.0).cgColor
+            let drop  = NSColor(calibratedWhite: 0.0, alpha: 0.30).cgColor
+            for (r, row) in gptGrid.enumerated() {
+                for (c, ch) in row.enumerated() where ch != "." {
+                    fillP(cx, cy, CGFloat(c + 1), CGFloat(r + 1), 1, 1, drop)
+                }
+            }
+            for (r, row) in gptGrid.enumerated() {
+                for (c, ch) in row.enumerated() {
+                    if ch == "#" {
+                        fillP(cx, cy, CGFloat(c), CGFloat(r), 1, 1, ink)
+                    } else if ch == "W" {
+                        fillP(cx, cy, CGFloat(c), CGFloat(r), 1, 1, white)
+                    }
+                }
+            }
+        }
+
+        ctx.restoreGState()
     }
 
     private func drawPixel(_ ctx: CGContext, ox: CGFloat, oy: CGFloat, px: CGFloat, x: Int, y: Int, color: CGColor) {

@@ -1,21 +1,72 @@
 import AppKit
 import QuartzCore
 
-/// Compact pixel-styled update banner embedded inside the expanded notch card.
-/// Shares the exact visual vocabulary of `musicBar` (`Fusion Pixel 12px` + `AnimatedPillButton`),
-/// and exposes explicit hover/hit-test hooks required by the non-activating `NotchPanel`.
+/// Segmented dark-pixel progress bar (matches the pixel block vocabulary of the volume bar).
+private final class PixelSegmentProgressBar: NSView {
+    var progress: Double = 0 {
+        didSet {
+            if abs(progress - oldValue) > 0.001 { needsDisplay = true }
+        }
+    }
+
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.saveGState()
+        ctx.setShouldAntialias(false)
+
+        let w = floor(bounds.width)
+        let h = floor(bounds.height)
+        guard w >= 12, h >= 4 else {
+            ctx.restoreGState()
+            return
+        }
+
+        // Dark recessed pixel slot
+        ctx.setFillColor(DarkPixelTheme.surfaceBottomLo.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.setFillColor(DarkPixelTheme.border.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: 1))
+        ctx.fill(CGRect(x: 0, y: h - 1, width: w, height: 1))
+
+        let innerW = w - 2
+        let blockW: CGFloat = 4
+        let gap: CGFloat = 1
+        let count = max(1, Int((innerW + gap) / (blockW + gap)))
+        let filled = Int((max(0, min(1, progress)) * Double(count)).rounded())
+
+        for i in 0..<count {
+            let bx = 1 + CGFloat(i) * (blockW + gap)
+            guard bx + blockW <= w - 1 else { break }
+            if i < filled {
+                ctx.setFillColor(DarkPixelTheme.keyPrimaryFill.cgColor)
+                ctx.fill(CGRect(x: bx, y: 1, width: blockW, height: max(1, h - 2)))
+            } else {
+                ctx.setFillColor(DarkPixelTheme.surfaceTopHi.withAlphaComponent(0.5).cgColor)
+                ctx.fill(CGRect(x: bx, y: 1, width: blockW, height: max(1, h - 2)))
+            }
+        }
+
+        ctx.restoreGState()
+    }
+}
+
+/// Compact dark-pixel update banner embedded inside the expanded notch card.
+/// Uses `DarkPixelBoxView`, zero-antialiasing `PixelIconView`, segmented pixel progress bar,
+/// and 3D pixel keycap `AnimatedPillButton`s.
 final class UpdateBannerView: NSView {
     var onPrimaryAction: (() -> Void)?
     var onSecondaryAction: (() -> Void)?
     var onDismiss: (() -> Void)?
 
-    private let iconView = NSImageView()
+    private let backgroundBox = DarkPixelBoxView()
+    private let iconView = PixelIconView()
     private let messageLabel = NSTextField(labelWithString: "")
-    private let progressTrack = NSView()
-    private let progressFill = NSView()
+    private let progressBar = PixelSegmentProgressBar()
     private let primaryButton = AnimatedPillButton(title: "", target: nil, action: nil)
     private let secondaryButton = AnimatedPillButton(title: "", target: nil, action: nil)
-    private let dismissButton = AnimatedPillButton(title: "×", target: nil, action: nil)
+    private let dismissButton = AnimatedPillButton(title: "", target: nil, action: nil)
 
     private var currentProgress: Double = 0
     private var showsProgress = false
@@ -27,8 +78,6 @@ final class UpdateBannerView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 9
-        layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.09).cgColor
         setupSubviews()
     }
 
@@ -37,25 +86,21 @@ final class UpdateBannerView: NSView {
     }
 
     private func setupSubviews() {
-        iconView.imageScaling = .scaleProportionallyDown
-        iconView.contentTintColor = .white
+        backgroundBox.pixelRadius = 6
+        backgroundBox.showRivets = false
+
+        iconView.pixelSize = 1.5
+        iconView.primaryColor = .white
 
         PixelFont.registerIfNeeded()
         messageLabel.font = PixelFont.ofSize(12)
-        messageLabel.textColor = .white
+        messageLabel.textColor = DarkPixelTheme.textPrimary
         messageLabel.lineBreakMode = .byTruncatingTail
         messageLabel.maximumNumberOfLines = 1
         messageLabel.usesSingleLineMode = true
         messageLabel.cell?.truncatesLastVisibleLine = true
 
-        progressTrack.wantsLayer = true
-        progressTrack.layer?.cornerRadius = 1.5
-        progressTrack.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
-        progressTrack.isHidden = true
-
-        progressFill.wantsLayer = true
-        progressFill.layer?.cornerRadius = 1.5
-        progressFill.layer?.backgroundColor = NSColor(calibratedWhite: 0.96, alpha: 1.0).cgColor
+        progressBar.isHidden = true
 
         styleActionButton(primaryButton, primary: true)
         primaryButton.target = self
@@ -65,26 +110,24 @@ final class UpdateBannerView: NSView {
         secondaryButton.target = self
         secondaryButton.action = #selector(handleSecondary)
 
-        dismissButton.title = "×"
+        dismissButton.title = ""
         dismissButton.isBordered = false
         dismissButton.wantsLayer = true
         dismissButton.disableDefaultHighlight()
-        dismissButton.font = PixelFont.ofSize(12)
-        dismissButton.contentTintColor = NSColor(calibratedWhite: 0.72, alpha: 1)
-        dismissButton.layer?.cornerRadius = 6
+        dismissButton.pixelStyle = .ghost
+        dismissButton.pixelIcon = .close
+        dismissButton.pixelIconSize = 1.5
+        dismissButton.pixelIconColor = DarkPixelTheme.textMuted
+        dismissButton.pixelIconHoverColor = .white
         dismissButton.hoverScale = 1.08
         dismissButton.pressScale = 0.90
-        dismissButton.baseBgColor = NSColor.clear.cgColor
-        dismissButton.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
-        dismissButton.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.28).cgColor
-        dismissButton.layer?.backgroundColor = dismissButton.baseBgColor
         dismissButton.target = self
         dismissButton.action = #selector(handleDismiss)
 
+        addSubview(backgroundBox)
         addSubview(iconView)
         addSubview(messageLabel)
-        addSubview(progressTrack)
-        progressTrack.addSubview(progressFill)
+        addSubview(progressBar)
         addSubview(primaryButton)
         addSubview(secondaryButton)
         addSubview(dismissButton)
@@ -95,20 +138,11 @@ final class UpdateBannerView: NSView {
         button.wantsLayer = true
         button.disableDefaultHighlight()
         button.font = PixelFont.ofSize(11)
-        button.layer?.cornerRadius = 6
+        button.pixelStyle = primary ? .primary : .secondary
         button.hoverScale = 1.04
         button.pressScale = 0.94
-        if primary {
-            button.contentTintColor = .black
-            button.baseBgColor = NSColor(calibratedWhite: 0.96, alpha: 1.0).cgColor
-            button.hoverBgColor = NSColor.white.cgColor
-            button.pressBgColor = NSColor(calibratedWhite: 0.80, alpha: 1.0).cgColor
-        } else {
-            button.contentTintColor = NSColor(calibratedWhite: 0.90, alpha: 1.0)
-            button.baseBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.15).cgColor
-            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.26).cgColor
-            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.35).cgColor
-        }
+        button.hoverLiftY = 0.8
+        button.pressDropY = -1.0
     }
 
     func apply(state: UpdateState, relocateNote: String? = nil) {
@@ -120,19 +154,25 @@ final class UpdateBannerView: NSView {
         secondaryButton.isEnabled = true
         dismissButton.isHidden = true
         dismissButton.isEnabled = true
-        layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.09).cgColor
+
+        backgroundBox.fillColor = DarkPixelTheme.surface
+        backgroundBox.borderColor = DarkPixelTheme.border
+        backgroundBox.topHighlightColor = DarkPixelTheme.surfaceTopHi
+        backgroundBox.rivetColor = DarkPixelTheme.rivet
 
         switch state {
         case .idle:
             messageLabel.stringValue = ""
         case .checking(let manual):
-            setSymbol("arrow.triangle.2.circlepath", tint: NSColor(calibratedWhite: 0.85, alpha: 1))
+            setIcon(.star, color: DarkPixelTheme.textSecondary)
             messageLabel.stringValue = manual ? "正在检查更新…" : ""
         case .upToDate(let version):
-            setSymbol("checkmark.circle.fill", tint: NSColor(calibratedRed: 0.42, green: 0.88, blue: 0.56, alpha: 1))
+            setIcon(.check, color: DarkPixelTheme.okAccent)
             messageLabel.stringValue = "已是最新版本 (v\(version))"
         case .available(let manifest, _):
-            setSymbol("arrow.down.circle.fill", tint: .white)
+            setIcon(.download, color: .white)
+            backgroundBox.borderColor = DarkPixelTheme.borderActive
+            backgroundBox.rivetColor = DarkPixelTheme.rivetActive
             if let note = relocateNote {
                 messageLabel.stringValue = "发现 \(manifest.tag) · \(note)"
             } else {
@@ -145,31 +185,36 @@ final class UpdateBannerView: NSView {
         case .downloading(let manifest, let progress):
             showsProgress = true
             currentProgress = max(0, min(1, progress))
+            progressBar.progress = currentProgress
             let pct = Int((currentProgress * 100.0).rounded())
-            setSymbol("arrow.down.circle", tint: .white)
+            setIcon(.download, color: .white)
+            backgroundBox.borderColor = DarkPixelTheme.borderActive
             messageLabel.stringValue = "下载 \(manifest.tag) · \(pct)%"
             primaryButton.title = "取消"
             styleActionButton(primaryButton, primary: false)
             primaryButton.isHidden = false
         case .verifying(let manifest):
-            setSymbol("checkmark.shield", tint: NSColor(calibratedWhite: 0.88, alpha: 1))
+            setIcon(.check, color: DarkPixelTheme.textSecondary)
             messageLabel.stringValue = "校验 \(manifest.tag) 中…"
             primaryButton.title = "取消"
             styleActionButton(primaryButton, primary: false)
             primaryButton.isHidden = false
         case .installing(let manifest):
-            setSymbol("arrow.clockwise.circle.fill", tint: NSColor(calibratedRed: 0.42, green: 0.88, blue: 0.56, alpha: 1))
+            setIcon(.check, color: DarkPixelTheme.okAccent)
             messageLabel.stringValue = "准备重启至 \(manifest.tag)…"
         case .manualRequired(let manifest, let reason):
-            setSymbol("exclamationmark.triangle.fill", tint: NSColor(calibratedRed: 0.98, green: 0.78, blue: 0.34, alpha: 1))
+            setIcon(.warning, color: DarkPixelTheme.warnAccent)
             messageLabel.stringValue = manifest.map { "发现 \($0.tag) · 需手动更新" } ?? reason
             primaryButton.title = "发布页"
             styleActionButton(primaryButton, primary: true)
             primaryButton.isHidden = false
             dismissButton.isHidden = false
         case .failed(let message, _):
-            layer?.backgroundColor = NSColor(calibratedRed: 0.92, green: 0.30, blue: 0.28, alpha: 0.20).cgColor
-            setSymbol("exclamationmark.circle.fill", tint: NSColor(calibratedRed: 0.98, green: 0.48, blue: 0.45, alpha: 1))
+            backgroundBox.fillColor = DarkPixelTheme.errorFill
+            backgroundBox.borderColor = DarkPixelTheme.errorBorder
+            backgroundBox.topHighlightColor = DarkPixelTheme.errorHi
+            backgroundBox.rivetColor = DarkPixelTheme.errorBorder
+            setIcon(.error, color: DarkPixelTheme.errorAccent)
             messageLabel.stringValue = message
             primaryButton.title = "重试"
             styleActionButton(primaryButton, primary: true)
@@ -181,15 +226,15 @@ final class UpdateBannerView: NSView {
         }
 
         messageLabel.toolTip = messageLabel.stringValue
-        progressTrack.isHidden = !showsProgress
+        progressBar.isHidden = !showsProgress
         needsLayout = true
         layoutSubtreeIfNeeded()
     }
 
-    private func setSymbol(_ name: String, tint: NSColor) {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
-        iconView.image = NSImage(systemSymbolName: name, accessibilityDescription: name)?.withSymbolConfiguration(cfg)
-        iconView.contentTintColor = tint
+    private func setIcon(_ icon: StardewTheme.PixelIcon, color: NSColor) {
+        iconView.icon = icon
+        iconView.primaryColor = color
+        iconView.accentColor = color.withAlphaComponent(0.75)
     }
 
     override func layout() {
@@ -198,36 +243,34 @@ final class UpdateBannerView: NSView {
         let h = bounds.height
         guard w > 20, h > 10 else { return }
 
+        backgroundBox.frame = bounds
+
         var rightCursor = w - 6
         if !dismissButton.isHidden {
             let bw: CGFloat = 20
-            dismissButton.frame = NSRect(x: rightCursor - bw, y: (h - 20) / 2, width: bw, height: 20)
+            dismissButton.frame = NSRect(x: rightCursor - bw, y: floor((h - 20) / 2), width: bw, height: 20)
             rightCursor -= (bw + 4)
         }
         if !secondaryButton.isHidden {
-            let bw: CGFloat = 50
-            secondaryButton.frame = NSRect(x: rightCursor - bw, y: (h - 20) / 2, width: bw, height: 20)
+            let bw: CGFloat = 46
+            secondaryButton.frame = NSRect(x: rightCursor - bw, y: floor((h - 20) / 2), width: bw, height: 20)
             rightCursor -= (bw + 4)
         }
         if !primaryButton.isHidden {
-            let bw: CGFloat = primaryButton.title.count >= 4 ? 58 : (primaryButton.title.count >= 3 ? 50 : 42)
-            primaryButton.frame = NSRect(x: rightCursor - bw, y: (h - 20) / 2, width: bw, height: 20)
+            let bw: CGFloat = primaryButton.title.count <= 2 ? 38 : 58
+            primaryButton.frame = NSRect(x: rightCursor - bw, y: floor((h - 20) / 2), width: bw, height: 20)
             rightCursor -= (bw + 6)
         }
 
-        let iconY: CGFloat = showsProgress ? 10 : (h - 14) / 2
-        iconView.frame = NSRect(x: 8, y: iconY, width: 14, height: 14)
-
-        let labelX: CGFloat = 26
-        let labelW = max(20, rightCursor - labelX)
-        let labelY: CGFloat = showsProgress ? 9 : (h - 16) / 2
-        messageLabel.frame = NSRect(x: labelX, y: labelY, width: labelW, height: 16)
-
+        iconView.frame = NSRect(x: 8, y: floor((h - 14) / 2), width: 14, height: 14)
+        let textX: CGFloat = 26
+        let textW = max(20, rightCursor - textX)
         if showsProgress {
-            let trackW = max(20, rightCursor - labelX)
-            progressTrack.frame = NSRect(x: labelX, y: 4, width: trackW, height: 3)
-            let fillW = currentProgress > 0.001 ? max(2, trackW * CGFloat(currentProgress)) : 0
-            progressFill.frame = NSRect(x: 0, y: 0, width: fillW, height: 3)
+            messageLabel.frame = NSRect(x: textX, y: 12, width: textW, height: 15)
+            progressBar.frame = NSRect(x: textX, y: 4, width: textW, height: 5)
+            progressBar.progress = currentProgress
+        } else {
+            messageLabel.frame = NSRect(x: textX, y: floor((h - 15) / 2) - 0.5, width: textW, height: 15)
         }
     }
 
@@ -238,9 +281,13 @@ final class UpdateBannerView: NSView {
             dismissButton.setHovered(false)
             return
         }
-        primaryButton.setHovered(!primaryButton.isHidden && primaryButton.bounds.contains(primaryButton.convert(pointInPanel, from: nil)))
-        secondaryButton.setHovered(!secondaryButton.isHidden && secondaryButton.bounds.contains(secondaryButton.convert(pointInPanel, from: nil)))
-        dismissButton.setHovered(!dismissButton.isHidden && dismissButton.bounds.contains(dismissButton.convert(pointInPanel, from: nil)))
+        for btn in [primaryButton, secondaryButton, dismissButton] {
+            if btn.isHidden {
+                btn.setHovered(false)
+            } else {
+                btn.setHovered(btn.bounds.contains(btn.convert(pointInPanel, from: nil)))
+            }
+        }
     }
 
     func resetVisualState() {
@@ -249,15 +296,7 @@ final class UpdateBannerView: NSView {
         dismissButton.resetVisualState()
     }
 
-    @objc private func handlePrimary() {
-        onPrimaryAction?()
-    }
-
-    @objc private func handleSecondary() {
-        onSecondaryAction?()
-    }
-
-    @objc private func handleDismiss() {
-        onDismiss?()
-    }
+    @objc private func handlePrimary() { onPrimaryAction?() }
+    @objc private func handleSecondary() { onSecondaryAction?() }
+    @objc private func handleDismiss() { onDismiss?() }
 }

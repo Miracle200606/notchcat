@@ -46,6 +46,7 @@ final class PixelContextMenu: NSObject {
     private var mainPivot: CGPoint = .zero
     private var subPivot: CGPoint = .zero
     private var submenuOpenedLeft = false
+    private var submenuHideWork: DispatchWorkItem?
     private var closingPanels: [MenuPanel] = []
 
     private var outsideClickMonitor: Any?
@@ -85,10 +86,12 @@ final class PixelContextMenu: NSObject {
         )
         content.onDismiss = { [weak self] in self?.dismiss(animated: true) }
         content.onHoverSubmenuTrigger = { [weak self] rectInView in
+            self?.submenuHideWork?.cancel()
+            self?.submenuHideWork = nil
             self?.showSubmenuIfNeeded(triggerRect: rectInView)
         }
         content.onHoverNonSubmenu = { [weak self] in
-            self?.hideSubmenu(animated: true)
+            self?.scheduleHideSubmenu()
         }
 
         let size = content.preferredSize
@@ -111,6 +114,7 @@ final class PixelContextMenu: NSObject {
 
         panel.displayIfNeeded()
         panel.orderFrontRegardless()
+        content.startMicroMotion()
         animateIn(content: content, pivot: pivot, offsetX: 0, offsetY: 0, isSubmenu: false)
 
         installMonitors()
@@ -143,6 +147,8 @@ final class PixelContextMenu: NSObject {
 
     func dismiss(animated: Bool = true) {
         guard isOpen || mainPanel != nil else { return }
+        submenuHideWork?.cancel()
+        submenuHideWork = nil
         removeMonitors()
         hideSubmenu(animated: animated)
 
@@ -153,6 +159,7 @@ final class PixelContextMenu: NSObject {
         mainView = nil
         isOpen = false
 
+        closingView?.stopMicroMotion()
         if let closingPanel, let closingView {
             closingPanel.ignoresMouseEvents = true
             if animated {
@@ -164,7 +171,23 @@ final class PixelContextMenu: NSObject {
         onDidClose?()
     }
 
+    private func scheduleHideSubmenu() {
+        guard subPanel != nil else { return }
+        submenuHideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.subPanel != nil else { return }
+            let pt = NSEvent.mouseLocation
+            if self.subContentScreenRect?.contains(pt) == true { return }
+            self.hideSubmenu(animated: true)
+        }
+        submenuHideWork = work
+        // 0.14s diagonal grace delay so moving from "小猫品种" into the side submenu never drops it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+    }
+
     private func showSubmenuIfNeeded(triggerRect: NSRect) {
+        submenuHideWork?.cancel()
+        submenuHideWork = nil
         guard let mainContentRect = mainContentScreenRect, let provider = submenuEntriesProvider else { return }
         submenuTriggerFrame = triggerRect
         if subPanel != nil { return }
@@ -201,10 +224,13 @@ final class PixelContextMenu: NSObject {
 
         panel.displayIfNeeded()
         panel.orderFrontRegardless()
-        animateIn(content: content, pivot: pivot, offsetX: openedLeft ? 8 : -8, offsetY: 0, isSubmenu: true)
+        content.startMicroMotion()
+        animateIn(content: content, pivot: pivot, offsetX: openedLeft ? 10 : -10, offsetY: 0, isSubmenu: true)
     }
 
     private func hideSubmenu(animated: Bool = true) {
+        submenuHideWork?.cancel()
+        submenuHideWork = nil
         guard let closingPanel = subPanel, let closingView = subView else {
             subPanel = nil
             subView = nil
@@ -214,9 +240,10 @@ final class PixelContextMenu: NSObject {
         let openedLeft = submenuOpenedLeft
         subPanel = nil
         subView = nil
+        closingView.stopMicroMotion()
         closingPanel.ignoresMouseEvents = true
         if animated {
-            animateOut(panel: closingPanel, content: closingView, pivot: pivot, offsetX: openedLeft ? 6 : -6, offsetY: 0, isSubmenu: true)
+            animateOut(panel: closingPanel, content: closingView, pivot: pivot, offsetX: openedLeft ? 7 : -7, offsetY: 0, isSubmenu: true)
         } else {
             closingPanel.orderOut(nil)
         }
@@ -293,8 +320,8 @@ final class PixelContextMenu: NSObject {
 
         let startTransform = makePivotTransform(
             pivot: pivot,
-            scaleX: isSubmenu ? 0.78 : 0.32,
-            scaleY: isSubmenu ? 0.88 : 0.32,
+            scaleX: isSubmenu ? 0.84 : 0.46,
+            scaleY: isSubmenu ? 0.90 : 0.36,
             tx: offsetX,
             ty: offsetY
         )
@@ -302,16 +329,16 @@ final class PixelContextMenu: NSObject {
         let spring = CASpringAnimation(keyPath: "transform")
         spring.fromValue = NSValue(caTransform3D: startTransform)
         spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
-        spring.mass = isSubmenu ? 0.62 : 0.65
-        spring.stiffness = isSubmenu ? 560 : 540
-        spring.damping = isSubmenu ? 27 : 26
-        spring.initialVelocity = isSubmenu ? 1.5 : 2.5
+        spring.mass = isSubmenu ? 0.58 : 0.60
+        spring.stiffness = isSubmenu ? 600 : 580
+        spring.damping = isSubmenu ? 26 : 25
+        spring.initialVelocity = isSubmenu ? 1.8 : 2.8
         spring.duration = spring.settlingDuration
 
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = 0.0
         fade.toValue = 1.0
-        fade.duration = isSubmenu ? 0.09 : 0.10
+        fade.duration = isSubmenu ? 0.08 : 0.09
         fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
 
         CATransaction.begin()
@@ -331,13 +358,13 @@ final class PixelContextMenu: NSObject {
         closingPanels.append(panel)
 
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let duration: CFTimeInterval = reduceMotion ? 0.08 : (isSubmenu ? 0.10 : 0.13)
+        let duration: CFTimeInterval = reduceMotion ? 0.07 : (isSubmenu ? 0.09 : 0.11)
         let currentOpacity = layer.presentation()?.opacity ?? layer.opacity
         let currentTransform = layer.presentation()?.transform ?? layer.transform
         let endTransform = makePivotTransform(
             pivot: pivot,
-            scaleX: isSubmenu ? 0.82 : 0.38,
-            scaleY: isSubmenu ? 0.90 : 0.38,
+            scaleX: isSubmenu ? 0.84 : 0.42,
+            scaleY: isSubmenu ? 0.90 : 0.36,
             tx: offsetX,
             ty: offsetY
         )
@@ -451,6 +478,8 @@ final class PixelContextMenu: NSObject {
     private func updateHoverAtScreenPoint(_ pt: NSPoint) {
         if let subRect = subContentScreenRect, let subView {
             if subRect.contains(pt) {
+                submenuHideWork?.cancel()
+                submenuHideWork = nil
                 let local = NSPoint(x: pt.x - subRect.minX, y: pt.y - subRect.minY)
                 subView.updateHover(localPoint: local)
                 mainView?.keepSubmenuRowHighlighted()
@@ -490,9 +519,18 @@ private final class PixelMenuContentView: NSView {
     private let isSubmenu: Bool
 
     private var hoveredIndex: Int?
+    private var clickedIndex: Int?
     private var draggingVolumeIndex: Int?
     private var localVolumePercent: Int = 70
     private var localVolumeMuted: Bool = false
+
+    // Smooth menu micro-motion (runs ONLY while menu is open -> zero idle cost when closed)
+    private var microTimer: Timer?
+    private var lastMicroTime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private var animPhase: Double = 0
+    private var visualHoverY: CGFloat?
+    private var visualHoverAlpha: CGFloat = 0
+    private var lastCursorBob: Int = 0
 
     private static let framePad: CGFloat = 6
     private static let rowHeightAction: CGFloat = 24
@@ -525,6 +563,72 @@ private final class PixelMenuContentView: NSView {
 
     override var isOpaque: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    deinit {
+        stopMicroMotion()
+    }
+
+    func startMicroMotion() {
+        guard microTimer == nil else { return }
+        lastMicroTime = ProcessInfo.processInfo.systemUptime
+        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            self?.stepMicroMotion()
+        }
+        t.tolerance = 0.002
+        RunLoop.main.add(t, forMode: .common)
+        microTimer = t
+    }
+
+    func stopMicroMotion() {
+        microTimer?.invalidate()
+        microTimer = nil
+    }
+
+    private func stepMicroMotion() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = min(max(now - lastMicroTime, 0.001), 0.05)
+        lastMicroTime = now
+        animPhase += dt
+
+        var dirty = false
+
+        // Smooth gliding parchment hover band across rows
+        let targetAlpha: CGFloat = hoveredIndex != nil ? 1.0 : 0.0
+        let alphaK = CGFloat(1.0 - exp(-22.0 * dt))
+        let newAlpha = visualHoverAlpha + (targetAlpha - visualHoverAlpha) * alphaK
+        if abs(newAlpha - visualHoverAlpha) > 0.005 {
+            visualHoverAlpha = abs(targetAlpha - newAlpha) < 0.01 ? targetAlpha : newAlpha
+            dirty = true
+        }
+
+        if let idx = hoveredIndex, idx < rowRects.count {
+            let targetY = rowRects[idx].minY
+            if let curY = visualHoverY {
+                let yK = CGFloat(1.0 - exp(-28.0 * dt))
+                let nextY = curY + (targetY - curY) * yK
+                if abs(nextY - curY) > 0.1 {
+                    visualHoverY = abs(targetY - nextY) < 0.25 ? targetY : nextY
+                    dirty = true
+                }
+            } else {
+                visualHoverY = targetY
+                dirty = true
+            }
+
+            // Crisp 1pt integer horizontal RPG cursor bob
+            let bob = sin(animPhase * 7.5) > 0.0 ? 1 : 0
+            if bob != lastCursorBob {
+                lastCursorBob = bob
+                dirty = true
+            }
+        } else if visualHoverAlpha <= 0.01 {
+            visualHoverY = nil
+        }
+
+        if dirty {
+            needsDisplay = true
+        }
+    }
 
     func updateEntries(_ newEntries: [PixelMenuEntry]) {
         self.entries = newEntries
@@ -618,10 +722,14 @@ private final class PixelMenuContentView: NSView {
                 onHoverSubmenuTrigger?(rowRects[idx])
                 return
             }
+            clickedIndex = idx
+            needsDisplay = true
             onDismiss?()
             handler?()
 
         case .breedOption(_, _, let handler):
+            clickedIndex = idx
+            needsDisplay = true
             onDismiss?()
             handler()
 
@@ -650,7 +758,10 @@ private final class PixelMenuContentView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        draggingVolumeIndex = nil
+        if draggingVolumeIndex != nil {
+            draggingVolumeIndex = nil
+            needsDisplay = true
+        }
     }
 
     private func handleVolumeDrag(point: NSPoint, in rect: NSRect, onChange: (Int) -> Void) {
@@ -678,6 +789,21 @@ private final class PixelMenuContentView: NSView {
         }
 
         PixelFont.registerIfNeeded()
+
+        // Smooth gliding hover highlight band behind all menu rows (zero-AA pixel borders)
+        if let hoverY = visualHoverY, visualHoverAlpha > 0.02 {
+            let innerW = fixedWidth - Self.framePad * 2
+            let glideRect = NSRect(
+                x: Self.framePad + 2,
+                y: floor(hoverY) + 1,
+                width: innerW - 4,
+                height: Self.rowHeightAction - 2
+            )
+            let isFlash = (clickedIndex != nil && clickedIndex == hoveredIndex)
+            drawHoverHighlight(in: glideRect, alpha: visualHoverAlpha, flash: isFlash)
+        }
+
+        let cursorBobX: CGFloat = CGFloat(lastCursorBob)
 
         for (idx, entry) in entries.enumerated() {
             let rect = rowRects[idx]
@@ -734,14 +860,10 @@ private final class PixelMenuContentView: NSView {
                 )
 
             case .action(_, let title, let icon, let iconAccent, let enabled, let checked, let hasSubmenu, _):
-                if isHovered && enabled {
-                    drawHoverHighlight(in: rect.insetBy(dx: 2, dy: 1))
-                }
-
-                // Hover cursor arrow (classic Stardew RPG selector!)
+                // Hover cursor arrow (classic Stardew RPG selector with gentle 1pt pixel bob!)
                 if isHovered && enabled {
                     StardewTheme.PixelIcon.arrowRight.draw(
-                        at: CGPoint(x: rect.minX + 6, y: floor(rect.midY - 3.5)),
+                        at: CGPoint(x: rect.minX + 6 + cursorBobX, y: floor(rect.midY - 3.5)),
                         pixelSize: 1.0,
                         primary: StardewTheme.ink
                     )
@@ -778,11 +900,8 @@ private final class PixelMenuContentView: NSView {
 
             case .breedOption(let breed, let selected, _):
                 if isHovered {
-                    drawHoverHighlight(in: rect.insetBy(dx: 2, dy: 1))
-                }
-                if isHovered {
                     StardewTheme.PixelIcon.arrowRight.draw(
-                        at: CGPoint(x: rect.minX + 5, y: floor(rect.midY - 3.5)),
+                        at: CGPoint(x: rect.minX + 5 + cursorBobX, y: floor(rect.midY - 3.5)),
                         pixelSize: 1.0,
                         primary: StardewTheme.ink
                     )
@@ -841,9 +960,10 @@ private final class PixelMenuContentView: NSView {
                         ctx.setFillColor(StardewTheme.ink.cgColor)
                         ctx.fill(r)
                         if i < filled {
-                            ctx.setFillColor(StardewTheme.goldFill.cgColor)
+                            let isActiveCap = (draggingVolumeIndex == idx && i == filled - 1)
+                            ctx.setFillColor((isActiveCap ? StardewTheme.goldHi : StardewTheme.goldFill).cgColor)
                             ctx.fill(r.insetBy(dx: 1, dy: 1))
-                            ctx.setFillColor(StardewTheme.goldHi.cgColor)
+                            ctx.setFillColor((isActiveCap ? StardewTheme.rivetHi : StardewTheme.goldHi).cgColor)
                             ctx.fill(CGRect(x: bx + 1, y: blockY + blockH - 2, width: blockW - 2, height: 1))
                         } else {
                             ctx.setFillColor(StardewTheme.parchmentLo.cgColor)
@@ -863,13 +983,16 @@ private final class PixelMenuContentView: NSView {
         }
     }
 
-    private func drawHoverHighlight(in rect: NSRect) {
+    private func drawHoverHighlight(in rect: NSRect, alpha: CGFloat = 1.0, flash: Bool = false) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.saveGState()
         ctx.setShouldAntialias(false)
-        ctx.setFillColor(StardewTheme.parchmentHov.cgColor)
+        ctx.setAlpha(alpha)
+        let fill = flash ? StardewTheme.goldHi : StardewTheme.parchmentHov
+        let border = flash ? StardewTheme.goldLo : StardewTheme.woodLight
+        ctx.setFillColor(fill.cgColor)
         ctx.fill(rect)
-        ctx.setFillColor(StardewTheme.woodLight.cgColor)
+        ctx.setFillColor(border.cgColor)
         ctx.fill(CGRect(x: rect.minX, y: rect.maxY - 1, width: rect.width, height: 1))
         ctx.fill(CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: 1))
         ctx.restoreGState()

@@ -26,8 +26,8 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     private static let pillBottomRadius: CGFloat = 11
     private static let cardBottomRadius: CGFloat = 22
     private static let cardTotalWidth: CGFloat = 312
-    private static let baseCardDropBelowBar: CGFloat = 184
-    private static let expandedUpdateCardDropBelowBar: CGFloat = 222
+    private static let baseCardDropBelowBar: CGFloat = 190
+    private static let expandedUpdateCardDropBelowBar: CGFloat = 228
     private static let panelWidth: CGFloat = 372
     private static let panelHeight: CGFloat = 282
     private static let hoverLeaveDelay: TimeInterval = 0.90 // grace delay before folding back
@@ -39,6 +39,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
     private let store: SessionStateStore
     private let updateManager: UpdateManager
+    private let quotaTracker: AgentQuotaTracker
     private let sounds = SoundManager()
     private let music = AppleMusicController()
     private let panel: NotchPanel
@@ -48,17 +49,17 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     private let islandView = NSView()
 
     private let heroCat = CatView()
-    private let pillDot = NSView()
+    private let pillDot = PixelLedDotView()
 
     private let cardContent = NSView()
-    private let stateBadge = NSView()
-    private let stateBadgeDot = NSView()
+    private let stateBadge = DarkPixelBoxView()
+    private let stateBadgeDot = PixelLedDotView()
     private let stateLabel = NSTextField(labelWithString: "休息中")
-    private let toolLabel = NSTextField(labelWithString: "工具：—")
-    private let elapsedLabel = NSTextField(labelWithString: "耗时：--:--")
-    private let musicBar = NSView()
+    private let toolLabel = NSTextField(labelWithString: "待命中 · 随时开工")
+    private let elapsedLabel = NSTextField(labelWithString: "--:--")
+    private let quotaBar = PixelQuotaBarView()
+    private let musicBar = DarkPixelBoxView()
     private let musicArtworkView = AnimatedArtworkView()
-    private let musicArtworkIcon = NSImageView()
     private let musicTitleLabel = NSTextField(labelWithString: "Apple Music")
     private let musicArtistLabel = NSTextField(labelWithString: "未在播放 · 点 ▶ 启动")
     private let musicPrevButton = AnimatedPillButton(title: "", target: nil, action: nil)
@@ -66,7 +67,6 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     private let musicNextButton = AnimatedPillButton(title: "", target: nil, action: nil)
     private let updateBannerView = UpdateBannerView()
     private let openButton = AnimatedPillButton(title: "打开 Antigravity", target: nil, action: nil)
-    private let quitButton = AnimatedPillButton(title: "退出", target: nil, action: nil)
     private var lastMusicPlayingState: Bool?
     private var isUpdateBannerVisible = false
     private var updateAutoCloseWork: DispatchWorkItem?
@@ -75,6 +75,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
     private let pixelMenu = PixelContextMenu()
     private var lastAppliedState: CatSessionState?
+    private var lastAppliedSource: AgentSource?
     private var musicPhase: Double = 0
     private var musicSwayIntensity: CGFloat = 0
 
@@ -100,8 +101,20 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     private var dropStartVal: CGFloat = 0
     private var dropDelay: TimeInterval = 0
     private var dropDuration: TimeInterval = 0.24
-    private var isHighRefresh = false
+    private enum RefreshMode: Equatable {
+        case high   // 120 Hz during expand/collapse & pet spring choreography
+        case normal // 30 Hz when awake & tracking cursor/music/agent work
+        case nap    // 1 Hz low-power safety tick while resting mini-cat sleeps with eyes closed
+    }
+
+    private static let restNapDelay: TimeInterval = 6.0
+
+    private var refreshMode: RefreshMode = .normal
     private var currentCatVisualRect = NSRect.zero
+    private var lastMouseLocation: NSPoint = NSEvent.mouseLocation
+    private var lastMouseMoveAt: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private var napWakeMonitor: Any?
+    private var localNapWakeMonitor: Any?
 
     private var pointerInside = false
     private var isMenuOpen = false
@@ -126,9 +139,10 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     private var islandRightEdgeLocalX: CGFloat = 0
     private var notchLeftLocalX: CGFloat = 0
 
-    init(store: SessionStateStore, updateManager: UpdateManager) {
+    init(store: SessionStateStore, updateManager: UpdateManager, quotaTracker: AgentQuotaTracker = AgentQuotaTracker()) {
         self.store = store
         self.updateManager = updateManager
+        self.quotaTracker = quotaTracker
         self.panel = NotchPanel(
             contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: Self.panelHeight),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -145,9 +159,13 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         apply(snapshot: store.snapshot)
         apply(musicInfo: music.info)
         apply(updateState: updateManager.state, previousState: nil)
+        refreshQuotaBar()
 
         store.onChange = { [weak self] snap in
             self?.apply(snapshot: snap)
+        }
+        quotaTracker.onChange = { [weak self] in
+            self?.refreshQuotaBar()
         }
         music.onChange = { [weak self] info in
             self?.apply(musicInfo: info)
@@ -216,71 +234,68 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         heroCat.layer?.magnificationFilter = .nearest
         heroCat.layer?.minificationFilter = .nearest
         pillDot.wantsLayer = true
-        pillDot.layer?.cornerRadius = 3.5
 
         cardContent.wantsLayer = true
         cardContent.alphaValue = 0
         cardContent.isHidden = true
 
         stateBadge.wantsLayer = true
-        stateBadge.layer?.cornerRadius = 9
+        stateBadge.pixelRadius = 4
+        stateBadge.showRivets = false
 
         stateBadgeDot.wantsLayer = true
-        stateBadgeDot.layer?.cornerRadius = 3.5
 
         PixelFont.registerIfNeeded()
         stateLabel.font = PixelFont.ofSize(12)
-        stateLabel.textColor = .white
+        stateLabel.textColor = DarkPixelTheme.textPrimary
 
         toolLabel.font = PixelFont.ofSize(12)
-        toolLabel.textColor = NSColor(calibratedWhite: 0.78, alpha: 1)
+        toolLabel.textColor = DarkPixelTheme.textSecondary
         toolLabel.lineBreakMode = .byTruncatingTail
         toolLabel.maximumNumberOfLines = 1
         toolLabel.usesSingleLineMode = true
         toolLabel.cell?.truncatesLastVisibleLine = true
         toolLabel.wantsLayer = true
 
-        elapsedLabel.font = PixelFont.ofSize(12)
-        elapsedLabel.textColor = NSColor(calibratedWhite: 0.52, alpha: 1)
+        elapsedLabel.font = PixelFont.ofSize(11)
+        elapsedLabel.textColor = DarkPixelTheme.textMuted
+        elapsedLabel.alignment = .right
         elapsedLabel.maximumNumberOfLines = 1
         elapsedLabel.usesSingleLineMode = true
 
-        // Sleek monochrome Apple Music mini-player bar
+        quotaBar.wantsLayer = true
+
+        // Seamless pure-monochrome carbon-black Apple Music bar (echoes outer notch unity!)
         musicBar.wantsLayer = true
-        musicBar.layer?.cornerRadius = 11
-        musicBar.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor
+        musicBar.pixelRadius = 6
+        musicBar.showRivets = false
 
-        musicArtworkView.wantsLayer = true
-        musicArtworkView.layer?.cornerRadius = 7
-        musicArtworkView.layer?.masksToBounds = true
-        musicArtworkView.layer?.backgroundColor = NSColor.white.cgColor
-        musicArtworkView.imageScaling = .scaleProportionallyUpOrDown
-
-        let noteCfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .bold)
-        musicArtworkIcon.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: "Apple Music")?
-            .withSymbolConfiguration(noteCfg)
-        musicArtworkIcon.contentTintColor = .black
-        musicArtworkIcon.imageScaling = .scaleProportionallyDown
+        // Unified pixel-tile album artwork button (border + art + ♪ scale together as one crisp keycap!)
+        musicArtworkView.pixelRadius = 3
 
         musicTitleLabel.font = PixelFont.ofSize(12)
-        musicTitleLabel.textColor = .white
+        musicTitleLabel.textColor = DarkPixelTheme.textPrimary
         musicTitleLabel.lineBreakMode = .byTruncatingTail
         musicTitleLabel.maximumNumberOfLines = 1
+        musicTitleLabel.usesSingleLineMode = true
+        musicTitleLabel.cell?.truncatesLastVisibleLine = true
 
         musicArtistLabel.font = PixelFont.ofSize(12)
-        musicArtistLabel.textColor = NSColor(calibratedWhite: 0.56, alpha: 1)
+        musicArtistLabel.textColor = DarkPixelTheme.textMuted
         musicArtistLabel.lineBreakMode = .byTruncatingTail
         musicArtistLabel.maximumNumberOfLines = 1
+        musicArtistLabel.usesSingleLineMode = true
+        musicArtistLabel.cell?.truncatesLastVisibleLine = true
 
-        styleMusicControlButton(musicPrevButton, symbol: "backward.fill", size: 11, emphasized: false)
+        styleMusicControlButton(musicPrevButton, icon: .prev, emphasized: false)
         musicPrevButton.target = self
         musicPrevButton.action = #selector(musicPrevious)
 
-        styleMusicControlButton(musicPlayPauseButton, symbol: "play.fill", size: 12.5, emphasized: true)
+        styleMusicControlButton(musicPlayPauseButton, icon: .play, emphasized: true)
         musicPlayPauseButton.target = self
         musicPlayPauseButton.action = #selector(musicTogglePlayPause)
 
-        styleMusicControlButton(musicNextButton, symbol: "forward.fill", size: 11, emphasized: false)
+        styleMusicControlButton(musicNextButton, icon: .next, emphasized: false)
         musicNextButton.target = self
         musicNextButton.action = #selector(musicNext)
 
@@ -288,16 +303,12 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             self?.openAppleMusic()
         }
 
-        styleButton(openButton, title: "打开 Antigravity", primary: true)
+        styleButton(openButton, title: "打开 Antigravity", primary: true, icon: .antigravity, pixelRadius: 10)
         openButton.target = self
         openButton.action = #selector(openAntigravity)
         if NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.antigravity") == nil {
             openButton.isEnabled = false
         }
-
-        styleButton(quitButton, title: "退出", primary: false)
-        quitButton.target = self
-        quitButton.action = #selector(quitApp)
 
         islandView.addSubview(cardContent)
         islandView.addSubview(pillDot)
@@ -306,11 +317,11 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         cardContent.addSubview(stateBadge)
         stateBadge.addSubview(stateBadgeDot)
         stateBadge.addSubview(stateLabel)
-        cardContent.addSubview(toolLabel)
         cardContent.addSubview(elapsedLabel)
+        cardContent.addSubview(toolLabel)
+        cardContent.addSubview(quotaBar)
         cardContent.addSubview(musicBar)
         musicBar.addSubview(musicArtworkView)
-        musicArtworkView.addSubview(musicArtworkIcon)
         musicBar.addSubview(musicTitleLabel)
         musicBar.addSubview(musicArtistLabel)
         musicBar.addSubview(musicPrevButton)
@@ -330,7 +341,6 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         cardContent.addSubview(updateBannerView)
 
         cardContent.addSubview(openButton)
-        cardContent.addSubview(quitButton)
 
         let islandClick = NSClickGestureRecognizer(target: self, action: #selector(handleIslandClick(_:)))
         islandClick.buttonMask = 0x1
@@ -344,49 +354,35 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         panel.orderFrontRegardless()
     }
 
-    private func styleButton(_ button: AnimatedPillButton, title: String, primary: Bool) {
+    private func styleButton(_ button: AnimatedPillButton, title: String, primary: Bool, icon: StardewTheme.PixelIcon?, pixelRadius: Int = 2) {
         button.title = title
         button.isBordered = false
         button.wantsLayer = true
         button.disableDefaultHighlight()
         button.font = PixelFont.ofSize(12)
-        button.contentTintColor = primary ? .black : NSColor(calibratedWhite: 0.88, alpha: 1)
-        button.layer?.cornerRadius = 9
-        button.hoverScale = 1.03
-        button.pressScale = 0.955
-        if primary {
-            button.baseBgColor = NSColor(calibratedWhite: 0.96, alpha: 1.0).cgColor
-            button.hoverBgColor = NSColor.white.cgColor
-            button.pressBgColor = NSColor(calibratedWhite: 0.82, alpha: 1.0).cgColor
-        } else {
-            button.baseBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
-            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.25).cgColor
-            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.34).cgColor
-        }
-        button.layer?.backgroundColor = button.baseBgColor
+        button.pixelStyle = primary ? .primary : .secondary
+        button.pixelRadius = pixelRadius
+        button.pixelIcon = icon
+        button.pixelIconSize = 1.0
+        button.hoverScale = 1.022
+        button.pressScale = 0.968
+        button.hoverLiftY = 1.0
+        button.pressDropY = -1.2
     }
 
-    private func styleMusicControlButton(_ button: AnimatedPillButton, symbol: String, size: CGFloat, emphasized: Bool) {
+    private func styleMusicControlButton(_ button: AnimatedPillButton, icon: StardewTheme.PixelIcon, emphasized: Bool) {
+        button.title = ""
         button.isBordered = false
         button.wantsLayer = true
         button.disableDefaultHighlight()
-        button.imagePosition = .imageOnly
-        button.contentTintColor = emphasized ? .white : NSColor(calibratedWhite: 0.88, alpha: 1)
-        let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: symbol)?.withSymbolConfiguration(cfg)
-        button.layer?.cornerRadius = emphasized ? 13 : 12
-        button.hoverScale = 1.14
-        button.pressScale = 0.84
-        if emphasized {
-            button.baseBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
-            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.32).cgColor
-            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.42).cgColor
-        } else {
-            button.baseBgColor = NSColor.clear.cgColor
-            button.hoverBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
-            button.pressBgColor = NSColor(calibratedWhite: 1.0, alpha: 0.28).cgColor
-        }
-        button.layer?.backgroundColor = button.baseBgColor
+        button.pixelStyle = emphasized ? .mediaEmphasized : .ghost
+        button.pixelRadius = emphasized ? 4 : 3
+        button.pixelIcon = icon
+        button.pixelIconSize = 1.5
+        button.hoverScale = emphasized ? 1.09 : 1.10
+        button.pressScale = 0.88
+        button.hoverLiftY = 1.0
+        button.pressDropY = -1.0
     }
 
     private func setupMenu() {
@@ -455,7 +451,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             .action(
                 id: "open",
                 title: snap.activeSource.openButtonTitle,
-                icon: .antigravity,
+                icon: snap.activeSource == .codex ? .chatgpt : .antigravity,
                 enabled: snap.activeSource.resolveAppURL() != nil
             ) { [weak self] in
                 self?.openAntigravity()
@@ -486,7 +482,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             .action(
                 id: "src_codex",
                 title: "ChatGPT / Codex\(sourceStatus(.codex))",
-                icon: .antigravity,
+                icon: .chatgpt,
                 checked: snap.selectionMode == .manual(.codex)
             ) { [weak self] in
                 self?.store.setSelectionMode(.manual(.codex))
@@ -667,6 +663,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             self?.sounds.setScreenAsleep(false)
             self?.repositionPanel()
             self?.panel.orderFrontRegardless()
+            self?.wakeFromNap()
             self?.startFrameTimer()
         }
     }
@@ -933,9 +930,9 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         heroCat.alphaValue = 1.0
         heroCat.isHidden = false
 
-        // Resting status dot fades cleanly out as the card expands (stateBadgeDot takes over inside card).
+        // Resting pixel LED gem fades cleanly out as the card expands (stateBadgeDot takes over inside card).
         let dotAlpha: CGFloat = dt > 0.04 ? 0 : max(0, min(1, 1.0 - wt * 1.8))
-        pillDot.frame = NSRect(x: notchLeftLocalX - 10, y: barCenterY - 3.5, width: 7, height: 7)
+        pillDot.frame = NSRect(x: floor(notchLeftLocalX - 10), y: floor(barCenterY - 3), width: 6, height: 6)
         pillDot.alphaValue = dotAlpha
         pillDot.isHidden = dotAlpha < 0.02
 
@@ -950,44 +947,51 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         cardContent.alphaValue = contentAlpha
         cardContent.isHidden = contentAlpha < 0.02
 
-        // Top section: status badge, tool, elapsed (beside cat, aligned for crisp 12pt Fusion Pixel)
-        stateBadge.frame = NSRect(x: 120, y: contentH - 36, width: 88, height: 22)
-        stateBadgeDot.frame = NSRect(x: 8, y: 7.5, width: 7, height: 7)
-        stateLabel.frame = NSRect(x: 20, y: 3.5, width: 62, height: 15)
-        toolLabel.frame = NSRect(x: 120, y: contentH - 63, width: cardW - 134, height: 18)
-        elapsedLabel.frame = NSRect(x: 120, y: contentH - 84, width: cardW - 134, height: 17)
+        // Top section (clean monochrome HUD directly on #000000, zero box-on-box clutter):
+        // Row 1: [● 状态徽章]             AGY · 00:42
+        // Row 2: ▸ 当前活动
+        // Row 3: 今日  ■■□□□□□□  1轮 27s  (frameless pixel bar)
+        let sideMargin: CGFloat = 14
+        let rightEdge = cardW - sideMargin
+        let hudX: CGFloat = 120
+        let hudW = rightEdge - hudX
+        setFrameIfNeeded(stateBadge, NSRect(x: hudX, y: floor(contentH - 36), width: 76, height: 22))
+        setFrameIfNeeded(stateBadgeDot, NSRect(x: 8, y: 8, width: 6, height: 6))
+        setFrameIfNeeded(stateLabel, NSRect(x: 18, y: 3.5, width: 52, height: 15))
 
-        // Middle section: sleek monochrome Apple Music mini-player bar (42pt for crisp 2-line 12pt pixel font)
-        let barW = cardW - 32
+        setFrameIfNeeded(elapsedLabel, NSRect(x: hudX + 80, y: floor(contentH - 32.5), width: hudW - 80, height: 15))
+
+        setFrameIfNeeded(toolLabel, NSRect(x: hudX, y: floor(contentH - 61), width: hudW, height: 18))
+        setFrameIfNeeded(quotaBar, NSRect(x: hudX, y: floor(contentH - 84), width: hudW, height: 16))
+
+        // Middle section: unified dark-pixel Apple Music mini-player bar (46pt with balanced 6pt margins & 34pt artwork)
+        let barW = cardW - sideMargin * 2
         let musicPhaseIn = max(0, min(1, (dt - 0.22) / 0.72))
         let musicEase = 1.0 - pow(1.0 - musicPhaseIn, 3.0)
         let musicShiftY = (1.0 - musicEase) * 8.0
-        let musicBarY: CGFloat = isUpdateBannerVisible ? 86 : 48
-        setFrameIfNeeded(musicBar, NSRect(x: 16, y: musicBarY + musicShiftY, width: barW, height: 42))
+        let musicBarY: CGFloat = isUpdateBannerVisible ? 88 : 50
+        setFrameIfNeeded(musicBar, NSRect(x: sideMargin, y: floor(musicBarY + musicShiftY), width: barW, height: 46))
         musicBar.alphaValue = musicEase
-        setFrameIfNeeded(musicArtworkView, NSRect(x: 6, y: 6, width: 30, height: 30))
-        setFrameIfNeeded(musicArtworkIcon, NSRect(x: 5, y: 5, width: 20, height: 20))
-        setFrameIfNeeded(musicTitleLabel, NSRect(x: 43, y: 21, width: barW - 130, height: 16))
-        setFrameIfNeeded(musicArtistLabel, NSRect(x: 43, y: 5, width: barW - 130, height: 15))
-        setFrameIfNeeded(musicPrevButton, NSRect(x: barW - 84, y: 9, width: 24, height: 24))
-        setFrameIfNeeded(musicPlayPauseButton, NSRect(x: barW - 58, y: 8, width: 26, height: 26))
-        setFrameIfNeeded(musicNextButton, NSRect(x: barW - 30, y: 9, width: 24, height: 24))
+        setFrameIfNeeded(musicArtworkView, NSRect(x: 6, y: 6, width: 34, height: 34))
+        setFrameIfNeeded(musicTitleLabel, NSRect(x: 47, y: 23, width: barW - 144, height: 16))
+        setFrameIfNeeded(musicArtistLabel, NSRect(x: 47, y: 7, width: barW - 144, height: 15))
+        setFrameIfNeeded(musicPrevButton, NSRect(x: barW - 92, y: 10, width: 26, height: 26))
+        setFrameIfNeeded(musicPlayPauseButton, NSRect(x: barW - 63, y: 9, width: 28, height: 28))
+        setFrameIfNeeded(musicNextButton, NSRect(x: barW - 32, y: 10, width: 26, height: 26))
 
-        // Optional update banner tucked cleanly between music bar and action buttons
+        // Optional update banner tucked cleanly between music bar and action button
         updateBannerView.isHidden = !isUpdateBannerVisible
         if isUpdateBannerVisible {
-            setFrameIfNeeded(updateBannerView, NSRect(x: 16, y: 48 + musicShiftY, width: barW, height: 30))
+            setFrameIfNeeded(updateBannerView, NSRect(x: sideMargin, y: floor(50 + musicShiftY), width: barW, height: 30))
             updateBannerView.alphaValue = musicEase
         }
 
-        // Bottom section: primary actions (subtle staggered cascade behind music bar!)
+        // Bottom section: full-width single-row primary button with concentric stepped pixel corners ("退出" lives in context menu)
         let btnPhaseIn = max(0, min(1, (dt - 0.30) / 0.68))
         let btnEase = 1.0 - pow(1.0 - btnPhaseIn, 3.0)
         let btnShiftY = (1.0 - btnEase) * 10.0
-        setFrameIfNeeded(openButton, NSRect(x: 16, y: 12 + btnShiftY, width: 194, height: 28))
+        setFrameIfNeeded(openButton, NSRect(x: sideMargin, y: floor(12 + btnShiftY), width: barW, height: 30))
         openButton.alphaValue = btnEase
-        setFrameIfNeeded(quitButton, NSRect(x: cardW - 16 - 78, y: 12 + btnShiftY, width: 78, height: 28))
-        quitButton.alphaValue = btnEase
     }
 
     private func setFrameIfNeeded(_ view: NSView, _ rect: NSRect) {
@@ -1033,14 +1037,16 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         setFrameRate(high: true)
 
         if expand {
+            wakeFromNap()
             installExpandedMonitors()
             startElapsedTimer()
             updateElapsedText()
+            refreshQuotaBar()
+            quotaTracker.refreshCodexPlanQuotaIfNeeded()
         } else {
             removeExpandedMonitors()
             stopElapsedTimer()
             openButton.resetVisualState()
-            quitButton.resetVisualState()
             musicPrevButton.resetVisualState()
             musicPlayPauseButton.resetVisualState()
             musicNextButton.resetVisualState()
@@ -1099,25 +1105,85 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     }
 
     private func startFrameTimer() {
-        setFrameRate(high: animActive || petAnimActive)
+        setRefreshMode((animActive || petAnimActive) ? .high : .normal)
     }
 
     private func setFrameRate(high: Bool) {
-        if frameTimer != nil && isHighRefresh == high { return }
+        setRefreshMode(high ? .high : .normal)
+    }
+
+    private func setRefreshMode(_ mode: RefreshMode) {
+        if frameTimer != nil && refreshMode == mode { return }
         frameTimer?.invalidate()
-        isHighRefresh = high
+        refreshMode = mode
         lastTickTime = ProcessInfo.processInfo.systemUptime
-        let interval: TimeInterval = high ? (1.0 / 120.0) : (1.0 / 30.0)
+
+        let interval: TimeInterval
+        let tolerance: TimeInterval
+        switch mode {
+        case .high:
+            interval = 1.0 / 120.0
+            tolerance = 0.0
+            removeNapWakeMonitors()
+        case .normal:
+            interval = 1.0 / 30.0
+            tolerance = 0.005
+            removeNapWakeMonitors()
+        case .nap:
+            // Ultra-low-power resting nap: 1 Hz fallback safety tick + passive mouse wake monitor.
+            interval = 1.0
+            tolerance = 0.25
+            installNapWakeMonitors()
+        }
+
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             self?.tick()
         }
-        timer.tolerance = high ? 0.0 : 0.005
+        timer.tolerance = tolerance
         RunLoop.main.add(timer, forMode: .common)
         frameTimer = timer
     }
 
+    private func installNapWakeMonitors() {
+        guard napWakeMonitor == nil && localNapWakeMonitor == nil else { return }
+        let handleWakeEvent: () -> Void = { [weak self] in
+            guard let self, self.refreshMode == .nap || self.heroCat.isSleeping else { return }
+            let pt = NSEvent.mouseLocation
+            if hypot(pt.x - self.lastMouseLocation.x, pt.y - self.lastMouseLocation.y) > 2.0 {
+                DispatchQueue.main.async { [weak self] in
+                    self?.wakeFromNap()
+                }
+            }
+        }
+        napWakeMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown]) { _ in
+            handleWakeEvent()
+        }
+        localNapWakeMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown]) { event in
+            handleWakeEvent()
+            return event
+        }
+    }
+
+    private func removeNapWakeMonitors() {
+        if let m = napWakeMonitor { NSEvent.removeMonitor(m); napWakeMonitor = nil }
+        if let m = localNapWakeMonitor { NSEvent.removeMonitor(m); localNapWakeMonitor = nil }
+    }
+
+    private func wakeFromNap(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        removeNapWakeMonitors()
+        lastMouseLocation = NSEvent.mouseLocation
+        lastMouseMoveAt = now
+        if heroCat.isSleeping {
+            heroCat.isSleeping = false
+        }
+        if refreshMode == .nap && !screenAsleep {
+            setRefreshMode((animActive || petAnimActive) ? .high : .normal)
+        }
+    }
+
     private func stopTimers() {
         frameTimer?.invalidate(); frameTimer = nil
+        removeNapWakeMonitors()
         stopElapsedTimer()
         hoverOpenWork?.cancel(); hoverOpenWork = nil
         hoverCloseWork?.cancel(); hoverCloseWork = nil
@@ -1186,8 +1252,16 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             updateGeometry(widthRaw: widthVal, dropRaw: dropVal)
         }
 
-        // Hover hit testing
+        // Hover hit testing & mouse-stillness nap tracking
         let mouse = NSEvent.mouseLocation
+        if hypot(mouse.x - lastMouseLocation.x, mouse.y - lastMouseLocation.y) > 1.5 {
+            lastMouseLocation = mouse
+            lastMouseMoveAt = now
+            if heroCat.isSleeping || refreshMode == .nap {
+                wakeFromNap(now: now)
+            }
+        }
+
         let triggerRect = screenRect(for: currentRestingRect()).insetBy(dx: -4, dy: -4)
         let expandedHitRect = screenRect(for: currentExpandedRect()).insetBy(dx: -4, dy: -4)
         let hit = isExpanded ? (expandedHitRect.contains(mouse) || triggerRect.contains(mouse)) : triggerRect.contains(mouse)
@@ -1195,7 +1269,26 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
         if hit != pointerInside {
             pointerInside = hit
+            if hit { wakeFromNap(now: now) }
             handleHoverChange(inside: hit)
+        }
+
+        let canNap = (store.snapshot.state == .idle)
+            && !isExpanded && !animActive && !petAnimActive
+            && !isMenuOpen && !music.info.isPlaying && !pointerInside
+
+        if canNap && (now - lastMouseMoveAt) >= Self.restNapDelay {
+            if !heroCat.isSleeping {
+                heroCat.isSleeping = true
+            }
+            // Step eyelid curtain until fully shut, then drop to 1 Hz low-power nap (ZERO redraws!).
+            let stillAnimating = heroCat.step(dt: dt, now: now)
+            if !stillAnimating && heroCat.isFullyAsleep && musicSwayIntensity == 0 {
+                setRefreshMode(.nap)
+            }
+            return
+        } else if heroCat.isSleeping {
+            heroCat.isSleeping = false
         }
 
         // Reliable cursor-driven hover states for every expanded button & artwork
@@ -1246,18 +1339,41 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
     private func apply(snapshot: SessionSnapshot) {
         let prevState = lastAppliedState
+        let prevSource = lastAppliedSource
         lastAppliedState = snapshot.state
+        lastAppliedSource = snapshot.activeSource
         let wasExpanded = isExpanded
 
+        if snapshot.activeSource == .antigravity,
+           prevSource == .antigravity,
+           let prevState, prevState.isBusy, snapshot.state.isTerminal {
+            quotaTracker.recordAntigravityTurn(duration: snapshot.lastTurnDuration)
+        }
+
+        if snapshot.state != .idle {
+            wakeFromNap()
+        }
         heroCat.state = snapshot.state
+        heroCat.activeSource = snapshot.activeSource
         let dotColor = dotNSColor(for: snapshot.state)
-        stateBadgeDot.layer?.backgroundColor = dotColor.cgColor
-        stateBadge.layer?.backgroundColor = dotColor.withAlphaComponent(0.18).cgColor
+        stateBadgeDot.ledColor = dotColor
+        if snapshot.state == .idle {
+            stateBadge.fillColor = DarkPixelTheme.surface
+            stateBadge.borderColor = DarkPixelTheme.border
+            stateBadge.topHighlightColor = DarkPixelTheme.surfaceTopHi
+        } else {
+            stateBadge.fillColor = dotColor.withAlphaComponent(0.11)
+            stateBadge.borderColor = dotColor.withAlphaComponent(0.38)
+            stateBadge.topHighlightColor = dotColor.withAlphaComponent(0.20)
+        }
+        stateBadge.bottomShadeColor = DarkPixelTheme.surfaceBottomLo
         stateLabel.stringValue = snapshot.state.label
         openButton.title = snapshot.activeSource.openButtonTitle
+        openButton.pixelIcon = (snapshot.activeSource == .codex) ? .chatgpt : .antigravity
         openButton.isEnabled = (snapshot.activeSource.resolveAppURL() != nil)
         updateToolLabel(for: snapshot)
         updateElapsedText()
+        refreshQuotaBar()
         refreshPillDotColor()
         if pixelMenu.isOpen {
             pixelMenu.updateEntries(buildPixelMenuEntries())
@@ -1296,6 +1412,9 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     }
 
     private func apply(musicInfo: MusicTrackInfo) {
+        if musicInfo.isPlaying {
+            wakeFromNap()
+        }
         heroCat.isMusicPlaying = musicInfo.isPlaying
         refreshPillDotColor()
 
@@ -1309,28 +1428,16 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             musicArtistLabel.stringValue = "未在播放 · 点 ▶ 启动"
         }
 
-        if let art = musicInfo.artwork {
-            musicArtworkView.image = art
-            musicArtworkView.layer?.backgroundColor = NSColor(calibratedWhite: 0.14, alpha: 1).cgColor
-            musicArtworkIcon.isHidden = true
-        } else {
-            musicArtworkView.image = nil
-            musicArtworkView.layer?.backgroundColor = NSColor.white.cgColor
-            musicArtworkIcon.isHidden = false
-        }
+        musicArtworkView.artworkImage = musicInfo.artwork
 
-        let symbolName = musicInfo.isPlaying ? "pause.fill" : "play.fill"
-        let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
-        musicPlayPauseButton.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: symbolName)?.withSymbolConfiguration(cfg)
+        musicPlayPauseButton.pixelIcon = musicInfo.isPlaying ? .pause : .play
         if let prevPlaying = lastMusicPlayingState, prevPlaying != musicInfo.isPlaying, isExpanded {
             musicPlayPauseButton.playPop()
         }
         lastMusicPlayingState = musicInfo.isPlaying
-        musicBar.layer?.backgroundColor = musicInfo.isPlaying
-            ? NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
-            : NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor
-        musicBar.layer?.borderWidth = musicInfo.isPlaying ? 1.0 : 0.0
-        musicBar.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
+        musicBar.fillColor = musicInfo.isPlaying ? DarkPixelTheme.surfaceHover : DarkPixelTheme.surface
+        musicBar.borderColor = musicInfo.isPlaying ? DarkPixelTheme.borderActive : DarkPixelTheme.border
+        musicBar.rivetColor = musicInfo.isPlaying ? DarkPixelTheme.rivetActive : DarkPixelTheme.rivet
         if pixelMenu.isOpen {
             pixelMenu.updateEntries(buildPixelMenuEntries())
         }
@@ -1338,46 +1445,49 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
     private func refreshPillDotColor() {
         if store.snapshot.state == .idle && music.info.isPlaying {
-            pillDot.layer?.backgroundColor = NSColor.white.cgColor
+            pillDot.ledColor = .white
         } else {
-            pillDot.layer?.backgroundColor = dotNSColor(for: store.snapshot.state).cgColor
+            pillDot.ledColor = dotNSColor(for: store.snapshot.state)
         }
+    }
+
+    private func refreshQuotaBar() {
+        quotaBar.display = quotaTracker.display(for: store.snapshot.activeSource)
     }
 
     private func updateToolLabel(for snapshot: SessionSnapshot) {
         let friendlyTool = snapshot.lastTool.map { Self.friendlyToolName($0) }
-        let srcTag = snapshot.activeSource.shortLabel
         let prefix: String
         let value: String
-        let prefixColor = NSColor(calibratedWhite: 0.48, alpha: 1)
+        let prefixColor: NSColor
         let valueColor: NSColor
 
         switch snapshot.state {
         case .idle:
-            prefix = "\(srcTag) "
+            prefix = "▸ "
             value = "待命中 · 随时开工"
-            valueColor = NSColor(calibratedWhite: 0.62, alpha: 1)
+            prefixColor = DarkPixelTheme.textMuted
+            valueColor = NSColor(calibratedWhite: 0.68, alpha: 1)
         case .thinking:
-            if let tool = friendlyTool {
-                prefix = "\(srcTag) 上步 "
-                value = tool
-            } else {
-                prefix = "\(srcTag) 思考 "
-                value = "梳理思路中..."
-            }
-            valueColor = NSColor(calibratedRed: 0.84, green: 0.78, blue: 1.0, alpha: 1)
+            prefix = friendlyTool != nil ? "▸ 上步 " : "▸ 思考 "
+            value = friendlyTool ?? "梳理思路中..."
+            prefixColor = NSColor(calibratedRed: 0.98, green: 0.78, blue: 0.24, alpha: 1)
+            valueColor = NSColor(calibratedRed: 1.00, green: 0.90, blue: 0.56, alpha: 1)
         case .working:
-            prefix = "\(srcTag) 正在 "
+            prefix = "▸ 正在 "
             value = friendlyTool ?? "执行任务中..."
-            valueColor = NSColor(calibratedWhite: 0.94, alpha: 1)
+            prefixColor = NSColor(calibratedRed: 0.25, green: 0.82, blue: 1.0, alpha: 1)
+            valueColor = DarkPixelTheme.textPrimary
         case .done:
-            prefix = "\(srcTag) 完成 "
+            prefix = "▸ 完成 "
             value = friendlyTool ?? "本轮任务已结束"
-            valueColor = NSColor(calibratedRed: 0.64, green: 0.96, blue: 0.78, alpha: 1)
+            prefixColor = NSColor(calibratedRed: 0.26, green: 0.88, blue: 0.56, alpha: 1)
+            valueColor = NSColor(calibratedRed: 0.68, green: 0.96, blue: 0.80, alpha: 1)
         case .error:
-            prefix = "\(srcTag) 异常 "
+            prefix = "▸ 异常 "
             value = friendlyTool ?? "执行中断"
-            valueColor = NSColor(calibratedRed: 1.0, green: 0.62, blue: 0.64, alpha: 1)
+            prefixColor = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.46, alpha: 1)
+            valueColor = NSColor(calibratedRed: 1.0, green: 0.64, blue: 0.66, alpha: 1)
         }
 
         let combined = prefix + value
@@ -1453,8 +1563,8 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
     private func dotNSColor(for state: CatSessionState) -> NSColor {
         switch state {
-        case .idle:     return NSColor(calibratedRed: 0.52, green: 0.60, blue: 0.72, alpha: 1)
-        case .thinking: return NSColor(calibratedRed: 0.72, green: 0.58, blue: 1.00, alpha: 1)
+        case .idle:     return NSColor(calibratedWhite: 0.56, alpha: 1)
+        case .thinking: return NSColor(calibratedRed: 0.98, green: 0.78, blue: 0.24, alpha: 1) // warm golden yellow
         case .working:  return NSColor(calibratedRed: 0.25, green: 0.82, blue: 1.00, alpha: 1)
         case .done:     return NSColor(calibratedRed: 0.26, green: 0.88, blue: 0.56, alpha: 1)
         case .error:    return NSColor(calibratedRed: 1.00, green: 0.42, blue: 0.46, alpha: 1)
@@ -1487,7 +1597,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             interval = nil
         }
         guard let interval else {
-            elapsedLabel.stringValue = "耗时：--:--"
+            elapsedLabel.stringValue = "--:--"
             return
         }
         let total = Int(interval)
@@ -1495,15 +1605,14 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         let m = (total % 3600) / 60
         let s = total % 60
         elapsedLabel.stringValue = h > 0
-            ? String(format: "耗时：%d:%02d:%02d", h, m, s)
-            : String(format: "耗时：%02d:%02d", m, s)
+            ? String(format: "%d:%02d:%02d", h, m, s)
+            : String(format: "%02d:%02d", m, s)
     }
 
     private func updateControlHoverStates(mouseScreen: NSPoint) {
         let active = isExpanded && dropVal > 0.72 && !cardContent.isHidden
         guard active else {
             openButton.setHovered(false)
-            quitButton.setHovered(false)
             musicPrevButton.setHovered(false)
             musicPlayPauseButton.setHovered(false)
             musicNextButton.setHovered(false)
@@ -1513,7 +1622,6 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         }
         let ptInPanel = NSPoint(x: mouseScreen.x - panel.frame.origin.x, y: mouseScreen.y - panel.frame.origin.y)
         openButton.setHovered(openButton.bounds.contains(openButton.convert(ptInPanel, from: nil)))
-        quitButton.setHovered(quitButton.bounds.contains(quitButton.convert(ptInPanel, from: nil)))
         musicPrevButton.setHovered(musicPrevButton.bounds.contains(musicPrevButton.convert(ptInPanel, from: nil)))
         musicPlayPauseButton.setHovered(musicPlayPauseButton.bounds.contains(musicPlayPauseButton.convert(ptInPanel, from: nil)))
         musicNextButton.setHovered(musicNextButton.bounds.contains(musicNextButton.convert(ptInPanel, from: nil)))
@@ -1524,7 +1632,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
         let pt = event.locationInWindow
         var interactiveViews: [NSView] = [
-            openButton, quitButton,
+            openButton,
             musicPrevButton, musicPlayPauseButton, musicNextButton,
             musicArtworkView
         ]
@@ -1602,6 +1710,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     }
 
     @objc private func handleRightClick(_ sender: NSClickGestureRecognizer) {
+        wakeFromNap()
         pixelMenu.show(entries: buildPixelMenuEntries(), at: NSEvent.mouseLocation)
     }
 

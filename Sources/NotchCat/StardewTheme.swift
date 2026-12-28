@@ -244,6 +244,7 @@ enum StardewTheme {
     enum PixelIcon {
         case arrowRight
         case antigravity
+        case chatgpt
         case reset
         case cat
         case note
@@ -280,14 +281,32 @@ enum StardewTheme {
                     "10000"
                 ]
             case .antigravity:
+                // Authentic Google Gemini 4-point concave sparkle (11×11 true quarter-circle silhouette, solid ink)
                 return [
-                    "...1...",
-                    "..121..",
-                    "..121..",
-                    ".12221.",
-                    "11.1.11",
-                    "1..1..1",
-                    "...1..."
+                    ".....1.....",
+                    ".....1.....",
+                    "....111....",
+                    "....111....",
+                    "..1111111..",
+                    "11111111111",
+                    "..1111111..",
+                    "....111....",
+                    "....111....",
+                    ".....1.....",
+                    ".....1....."
+                ]
+            case .chatgpt:
+                // Authentic OpenAI / ChatGPT 6-petal hexagonal blossom (9×9 crisp symmetrical pixel craft)
+                return [
+                    "..11.11..",
+                    ".1..1..1.",
+                    "1..111..1",
+                    "1.1...1.1",
+                    ".11...11.",
+                    "1.1...1.1",
+                    "1..111..1",
+                    ".1..1..1.",
+                    "..11.11.."
                 ]
             case .reset:
                 return [
@@ -310,24 +329,27 @@ enum StardewTheme {
                     "......."
                 ]
             case .note:
+                // Classic Apple Music beamed double eighth-note (♫) — crisp 9×9 balanced silhouette
                 return [
-                    "...1111",
-                    "...1..1",
-                    "...1..1",
-                    "...1..1",
-                    ".111.11",
-                    "1111.11",
-                    ".11...1"
+                    ".....1111",
+                    "..1111111",
+                    "..1111..1",
+                    "..1.....1",
+                    "..1.....1",
+                    "..1....11",
+                    ".11...111",
+                    "111....11",
+                    ".11......"
                 ]
             case .play:
                 return [
-                    "100000",
-                    "110000",
-                    "111000",
-                    "111100",
-                    "111000",
-                    "110000",
-                    "100000"
+                    "11000",
+                    "11100",
+                    "11110",
+                    "11111",
+                    "11110",
+                    "11100",
+                    "11000"
                 ]
             case .pause:
                 return [
@@ -510,14 +532,33 @@ enum StardewTheme {
             }
         }
 
+        /// Tight bounding box of inked pixels (`1` or `2`), ignoring empty leading/trailing columns or rows.
+        var inkedBounds: (minCol: Int, maxCol: Int, minRow: Int, maxRow: Int) {
+            let rows = bitmap
+            var minC = Int.max, maxC = -1, minR = Int.max, maxR = -1
+            for (rIdx, row) in rows.enumerated() {
+                for (cIdx, ch) in row.enumerated() where ch == "1" || ch == "2" {
+                    if cIdx < minC { minC = cIdx }
+                    if cIdx > maxC { maxC = cIdx }
+                    if rIdx < minR { minR = rIdx }
+                    if rIdx > maxR { maxR = rIdx }
+                }
+            }
+            if maxC < minC { return (0, 0, 0, 0) }
+            return (minC, maxC, minR, maxR)
+        }
+
         func draw(at origin: CGPoint, pixelSize: CGFloat = 1.0, primary: NSColor, accent: NSColor = rivetMid) {
-            guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+            guard let gctx = NSGraphicsContext.current else { return }
+            let ctx = gctx.cgContext
+            let flipped = gctx.isFlipped
             ctx.saveGState()
             ctx.setShouldAntialias(false)
             let rows = bitmap
             let h = rows.count
             for (rIdx, row) in rows.enumerated() {
-                let py = floor(origin.y) + CGFloat(h - 1 - rIdx) * pixelSize
+                let rowY = flipped ? rIdx : (h - 1 - rIdx)
+                let py = floor(origin.y) + CGFloat(rowY) * pixelSize
                 for (cIdx, ch) in row.enumerated() {
                     if ch == "1" {
                         ctx.setFillColor(primary.cgColor)
@@ -525,6 +566,46 @@ enum StardewTheme {
                     } else if ch == "2" {
                         ctx.setFillColor(accent.cgColor)
                         ctx.fill(CGRect(x: floor(origin.x) + CGFloat(cIdx) * pixelSize, y: py, width: pixelSize, height: pixelSize))
+                    }
+                }
+            }
+            ctx.restoreGState()
+        }
+
+        /// Draws the icon centered inside `rect` using its exact inked pixel bounding box (zero trailing-blank bias).
+        func drawCentered(
+            in rect: NSRect,
+            pixelSize: CGFloat = 1.0,
+            primary: NSColor,
+            accent: NSColor = rivetMid,
+            opticalOffsetX: CGFloat = 0,
+            opticalOffsetY: CGFloat = 0
+        ) {
+            guard let gctx = NSGraphicsContext.current else { return }
+            let ctx = gctx.cgContext
+            let flipped = gctx.isFlipped
+            let b = inkedBounds
+            let rows = bitmap
+            let inkedW = CGFloat(b.maxCol - b.minCol + 1) * pixelSize
+            let inkedH = CGFloat(b.maxRow - b.minRow + 1) * pixelSize
+            // Snap to 0.5pt (= exact 1px on 2x Retina) instead of floor() so optical offsets are never truncated away.
+            let ox = ((rect.minX + (rect.width - inkedW) / 2.0 + opticalOffsetX) * 2.0).rounded() / 2.0
+            let oy = ((rect.minY + (rect.height - inkedH) / 2.0 + opticalOffsetY) * 2.0).rounded() / 2.0
+
+            ctx.saveGState()
+            ctx.setShouldAntialias(false)
+            for rIdx in b.minRow...b.maxRow {
+                let row = Array(rows[rIdx])
+                let rowY = flipped ? (rIdx - b.minRow) : (b.maxRow - rIdx)
+                let py = oy + CGFloat(rowY) * pixelSize
+                for cIdx in b.minCol...b.maxCol where cIdx < row.count {
+                    let ch = row[cIdx]
+                    if ch == "1" {
+                        ctx.setFillColor(primary.cgColor)
+                        ctx.fill(CGRect(x: ox + CGFloat(cIdx - b.minCol) * pixelSize, y: py, width: pixelSize, height: pixelSize))
+                    } else if ch == "2" {
+                        ctx.setFillColor(accent.cgColor)
+                        ctx.fill(CGRect(x: ox + CGFloat(cIdx - b.minCol) * pixelSize, y: py, width: pixelSize, height: pixelSize))
                     }
                 }
             }

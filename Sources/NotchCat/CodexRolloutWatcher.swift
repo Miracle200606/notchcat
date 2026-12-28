@@ -14,6 +14,7 @@ final class CodexRolloutWatcher {
 
     private let sessionsRoot: URL
     private let onEvent: (Data, Date) -> Void
+    private let onUsage: ((CodexUsageSample) -> Void)?
     private let isCodexRunning: () -> Bool
 
     private var timer: Timer?
@@ -41,10 +42,12 @@ final class CodexRolloutWatcher {
     init(
         sessionsRoot: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/sessions"),
         isCodexRunning: @escaping () -> Bool = { AgentSource.isRunningOnSystem(.codex) },
+        onUsage: ((CodexUsageSample) -> Void)? = nil,
         onEvent: @escaping (Data, Date) -> Void
     ) {
         self.sessionsRoot = sessionsRoot
         self.isCodexRunning = isCodexRunning
+        self.onUsage = onUsage
         self.onEvent = onEvent
     }
 
@@ -53,7 +56,7 @@ final class CodexRolloutWatcher {
         isCodexRunning: @escaping () -> Bool = { AgentSource.isRunningOnSystem(.codex) },
         onEvent: @escaping (Data) -> Void
     ) {
-        self.init(sessionsRoot: sessionsRoot, isCodexRunning: isCodexRunning) { data, _ in
+        self.init(sessionsRoot: sessionsRoot, isCodexRunning: isCodexRunning, onUsage: nil) { data, _ in
             onEvent(data)
         }
     }
@@ -110,6 +113,41 @@ final class CodexRolloutWatcher {
         trackedFiles = Array(allFiles.prefix(8).map(\.url))
         seededInitialState = true
         lastDirScan = Date()
+
+        // Seed the most recent token_count sample so Codex CTX/quota shows immediately on launch.
+        if let onUsage {
+            for entry in allFiles.prefix(4) {
+                if let sample = readLatestUsageSample(from: entry.url) {
+                    onUsage(sample)
+                    break
+                }
+            }
+        }
+    }
+
+    private func readLatestUsageSample(from url: URL) -> CodexUsageSample? {
+        guard let size = fileSize(of: url), size > 0,
+              let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let readLen = min(size, 64 * 1024)
+        do {
+            try handle.seek(toOffset: size - readLen)
+            let tail = try handle.read(upToCount: Int(readLen)) ?? Data()
+            for lineData in tail.split(separator: 0x0A).reversed() {
+                guard !lineData.isEmpty,
+                      let obj = try? JSONSerialization.jsonObject(with: Data(lineData)) as? [String: Any],
+                      obj["type"] as? String == "event_msg",
+                      let payload = obj["payload"] as? [String: Any],
+                      payload["type"] as? String == "token_count",
+                      let sample = AgentQuotaTracker.parseTokenCountPayload(payload, timestamp: Self.parseTimestamp(from: obj) ?? Date()) else {
+                    continue
+                }
+                return sample
+            }
+        } catch {
+            return nil
+        }
+        return nil
     }
 
     private func tick(forceScan: Bool = false) {
@@ -261,12 +299,19 @@ final class CodexRolloutWatcher {
         var results: [(timestamp: Date, data: Data)] = []
         for lineData in completeSlice.split(separator: 0x0A) {
             guard !lineData.isEmpty else { continue }
-            guard let json = try? JSONSerialization.jsonObject(with: Data(lineData)) as? [String: Any],
-                  let eventPayload = Self.translateRolloutRecord(json, sessionId: sessionId) else {
+            guard let json = try? JSONSerialization.jsonObject(with: Data(lineData)) as? [String: Any] else {
                 continue
             }
             let ts = Self.parseTimestamp(from: json) ?? fallbackTimestamp
-            if let encoded = try? JSONSerialization.data(withJSONObject: eventPayload) {
+            if let onUsage,
+               json["type"] as? String == "event_msg",
+               let payload = json["payload"] as? [String: Any],
+               payload["type"] as? String == "token_count",
+               let sample = AgentQuotaTracker.parseTokenCountPayload(payload, timestamp: ts) {
+                onUsage(sample)
+            }
+            if let eventPayload = Self.translateRolloutRecord(json, sessionId: sessionId),
+               let encoded = try? JSONSerialization.data(withJSONObject: eventPayload) {
                 results.append((timestamp: ts, data: encoded))
             }
         }
