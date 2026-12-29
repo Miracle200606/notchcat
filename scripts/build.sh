@@ -30,6 +30,10 @@ clang -O2 \
     -o "$MACOS_DIR/notchcat-hook"
 
 cp "$ROOT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
+    mkdir -p "$APP_BUNDLE/Contents/Resources"
+    cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
 if [ -d "$ROOT_DIR/Resources/sounds" ] && ls "$ROOT_DIR"/Resources/sounds/*.wav >/dev/null 2>&1; then
     mkdir -p "$APP_BUNDLE/Contents/Resources/sounds"
     cp "$ROOT_DIR"/Resources/sounds/*.wav "$APP_BUNDLE/Contents/Resources/sounds/"

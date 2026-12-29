@@ -8,6 +8,8 @@
 	<string>NotchCat</string>
 	<key>CFBundleExecutable</key>
 	<string>NotchCat</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>local.miracle200606.NotchCat</string>
 	<key>CFBundleInfoDictionaryVersion</key>

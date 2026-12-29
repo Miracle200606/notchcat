@@ -371,3 +371,187 @@ final class PixelIconView: NSView {
         icon.drawCentered(in: bounds, pixelSize: pixelSize, primary: primaryColor, accent: accentColor)
     }
 }
+
+/// Frameless, OLED-black pixel traffic-light status indicator (`红 · 黄 · 绿`) paired with crisp Fusion Pixel
+/// text directly on `#000000` (zero box-on-box clutter, rich layered pixel glow & per-state motion).
+final class PixelTrafficLightView: NSView {
+    var state: CatSessionState = .idle {
+        didSet {
+            if state != oldValue {
+                phase = 0
+                needsDisplay = true
+            }
+        }
+    }
+
+    private var phase: Double = 0
+
+    override var isOpaque: Bool { false }
+
+    /// Advances traffic-light animation phase (called from panel's existing frame timer ONLY while expanded).
+    func step(dt: TimeInterval) {
+        phase += dt
+        needsDisplay = true
+    }
+
+    /// Computes `(red, yellow, green)` lamp intensities in `0...1` for the current state & phase.
+    /// Intuitive traffic-light mapping: Red = Stop/Idle (calm dim breath) or Error (rapid alert flash),
+    /// Yellow = Thinking (warm amber pulse), Green = Working / Done (vibrant emerald go!).
+    func lampIntensities() -> (red: CGFloat, yellow: CGFloat, green: CGFloat) {
+        switch state {
+        case .idle:
+            // Red light = stop / resting: calm, soft slow breathing on the left red orb; yellow & green unlit
+            let breath = 0.48 + 0.24 * (0.5 + 0.5 * sin(phase * 1.6))
+            return (CGFloat(breath), 0.0, 0.0)
+
+        case .thinking:
+            // Warm golden-yellow center orb breathing rhythmically with soft pixel bloom
+            let pulse = 0.52 + 0.48 * (0.5 + 0.5 * sin(phase * 4.4))
+            return (0.0, CGFloat(pulse), 0.0)
+
+        case .working:
+            // Radiant emerald-green orb with lively heartbeat pulse + subtle warm-amber ignition echo
+            let gPulse = 0.80 + 0.20 * (0.5 + 0.5 * sin(phase * 6.8))
+            let yEcho = max(0.0, sin(phase * 3.4 - 0.8)) * 0.24
+            return (0.0, CGFloat(yEcho), CGFloat(gPulse))
+
+        case .done:
+            // Smooth celebratory R -> Y -> G wave on arrival, then joyful bright green double-gleam
+            if phase < 0.60 {
+                let p = phase / 0.60
+                let r = max(0.0, 1.0 - abs(p - 0.16) * 4.5)
+                let y = max(0.0, 1.0 - abs(p - 0.48) * 4.5)
+                let g = min(1.0, max(0.0, (p - 0.52) * 3.0))
+                return (CGFloat(r), CGFloat(y), CGFloat(g))
+            }
+            let beat = 0.76 + 0.24 * abs(sin(phase * 4.8))
+            return (0.0, 0.0, CGFloat(beat))
+
+        case .error:
+            // Sharp crimson-red warning beacon flash
+            let flash = sin(phase * 10.5) > -0.1 ? 1.0 : 0.22
+            return (CGFloat(flash), 0.0, 0.0)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        PixelFont.registerIfNeeded()
+
+        let (rInt, yInt, gInt) = lampIntensities()
+
+        let textCol: NSColor
+        switch state {
+        case .idle:     textCol = NSColor(calibratedWhite: 0.72, alpha: 1.0)
+        case .thinking: textCol = NSColor(calibratedRed: 0.99, green: 0.86, blue: 0.46, alpha: 1.0)
+        case .working:  textCol = NSColor(calibratedWhite: 0.95, alpha: 1.0)
+        case .done:     textCol = NSColor(calibratedRed: 0.62, green: 0.96, blue: 0.76, alpha: 1.0)
+        case .error:    textCol = NSColor(calibratedRed: 1.00, green: 0.58, blue: 0.60, alpha: 1.0)
+        }
+
+        ctx.saveGState()
+        ctx.setShouldAntialias(false)
+
+        // Frameless 3-orb pixel traffic light directly on #000000 (10x10 pixel jewels, 5pt spacing -> clean, airy!)
+        let lampY = floor((bounds.height - 10) / 2.0)
+        let lampSpecs: [(x: CGFloat, intensity: CGFloat, deep: NSColor, lit: NSColor, hi: NSColor)] = [
+            (
+                x: 2,
+                intensity: rInt,
+                deep: NSColor(calibratedRed: 0.78, green: 0.16, blue: 0.22, alpha: 1.0),
+                lit:  NSColor(calibratedRed: 1.00, green: 0.34, blue: 0.36, alpha: 1.0),
+                hi:   NSColor(calibratedRed: 1.00, green: 0.76, blue: 0.76, alpha: 1.0)
+            ),
+            (
+                x: 17,
+                intensity: yInt,
+                deep: NSColor(calibratedRed: 0.82, green: 0.56, blue: 0.08, alpha: 1.0),
+                lit:  NSColor(calibratedRed: 0.99, green: 0.79, blue: 0.22, alpha: 1.0),
+                hi:   NSColor(calibratedRed: 1.00, green: 0.95, blue: 0.68, alpha: 1.0)
+            ),
+            (
+                x: 32,
+                intensity: gInt,
+                deep: NSColor(calibratedRed: 0.10, green: 0.62, blue: 0.34, alpha: 1.0),
+                lit:  NSColor(calibratedRed: 0.24, green: 0.88, blue: 0.52, alpha: 1.0),
+                hi:   NSColor(calibratedRed: 0.76, green: 1.00, blue: 0.86, alpha: 1.0)
+            ),
+        ]
+
+        for lamp in lampSpecs {
+            drawPixelOrb(ctx, x: lamp.x, y: lampY, intensity: lamp.intensity, deep: lamp.deep, lit: lamp.lit, hi: lamp.hi)
+        }
+
+        ctx.restoreGState()
+
+        // Crisp status label right beside the 3 orbs (no box around it — pure frameless HUD harmony!)
+        let attr = NSAttributedString(string: state.label, attributes: [
+            .font: PixelFont.ofSize(12),
+            .foregroundColor: textCol,
+        ])
+        let sz = attr.size()
+        let textX: CGFloat = 50
+        let textY = floor((bounds.height - sz.height) / 2.0) - 0.5
+        attr.draw(at: NSPoint(x: textX, y: textY))
+    }
+
+    private func drawPixelOrb(
+        _ ctx: CGContext,
+        x: CGFloat,
+        y: CGFloat,
+        intensity: CGFloat,
+        deep: NSColor,
+        lit: NSColor,
+        hi: NSColor
+    ) {
+        let t = max(0, min(1, intensity))
+
+        // Layered soft stepped pixel bloom directly onto pure #000000 when glowing
+        if t > 0.12 {
+            // Outer 14x14 soft pixel halo
+            ctx.setFillColor(lit.withAlphaComponent(0.14 * t).cgColor)
+            ctx.fill(CGRect(x: x + 1, y: y - 2, width: 8, height: 14))
+            ctx.fill(CGRect(x: x - 2, y: y + 1, width: 14, height: 8))
+            ctx.fill(CGRect(x: x - 1, y: y - 1, width: 12, height: 12))
+
+            // Inner 12x12 richer bloom
+            ctx.setFillColor(lit.withAlphaComponent(0.28 * t).cgColor)
+            ctx.fill(CGRect(x: x + 1, y: y - 1, width: 8, height: 12))
+            ctx.fill(CGRect(x: x - 1, y: y + 1, width: 12, height: 8))
+            ctx.fill(CGRect(x: x, y: y, width: 10, height: 10))
+        }
+
+        // Sleek dark obsidian-glass unlit palette (neutral charcoal, never muddy olive/brown)
+        let unlitRim  = NSColor(calibratedWhite: 0.18, alpha: 1.0)
+        let unlitFill = NSColor(calibratedWhite: 0.11, alpha: 1.0)
+
+        let rimCol  = unlitRim.blended(withFraction: t, of: deep) ?? deep
+        let bodyCol = unlitFill.blended(withFraction: t, of: lit) ?? lit
+
+        // 10x10 stepped pixel orb rim (clean octagonal pixel circle)
+        ctx.setFillColor(rimCol.cgColor)
+        ctx.fill(CGRect(x: x + 3, y: y,     width: 4, height: 10))
+        ctx.fill(CGRect(x: x + 1, y: y + 1, width: 8, height: 8))
+        ctx.fill(CGRect(x: x,     y: y + 3, width: 10, height: 4))
+
+        // 8x8 vivid luminous inner jewel body
+        ctx.setFillColor(bodyCol.cgColor)
+        ctx.fill(CGRect(x: x + 3, y: y + 1, width: 4, height: 8))
+        ctx.fill(CGRect(x: x + 2, y: y + 2, width: 6, height: 6))
+        ctx.fill(CGRect(x: x + 1, y: y + 3, width: 8, height: 4))
+
+        // Upper-center luminous hot-spot crescent when lit
+        if t > 0.25 {
+            let coreAlpha = min(1.0, (t - 0.25) / 0.75)
+            ctx.setFillColor(hi.withAlphaComponent(0.75 * coreAlpha).cgColor)
+            ctx.fill(CGRect(x: x + 3, y: y + 5, width: 4, height: 3))
+            ctx.fill(CGRect(x: x + 2, y: y + 4, width: 2, height: 3))
+        }
+
+        // Crisp 2x1 glass catchlight sparkle (non-flipped Y: upper-left is y + 7 / y + 6)
+        let gleamAlpha: CGFloat = 0.22 + 0.72 * t
+        ctx.setFillColor(NSColor(calibratedWhite: 1.0, alpha: gleamAlpha).cgColor)
+        ctx.fill(CGRect(x: x + 2, y: y + 7, width: 2, height: 1))
+        ctx.fill(CGRect(x: x + 2, y: y + 6, width: 1, height: 1))
+    }
+}

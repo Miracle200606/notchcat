@@ -52,9 +52,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     private let pillDot = PixelLedDotView()
 
     private let cardContent = NSView()
-    private let stateBadge = DarkPixelBoxView()
-    private let stateBadgeDot = PixelLedDotView()
-    private let stateLabel = NSTextField(labelWithString: "休息中")
+    private let trafficLightBadge = PixelTrafficLightView()
     private let toolLabel = NSTextField(labelWithString: "待命中 · 随时开工")
     private let elapsedLabel = NSTextField(labelWithString: "--:--")
     private let quotaBar = PixelQuotaBarView()
@@ -85,6 +83,11 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     private var petAnimElapsed: TimeInterval = 0
     private var petAnimDir: CGFloat = 1.0
     private static let petAnimDuration: TimeInterval = 0.58
+
+    // Playful drop-from-top-of-notch entrance animation on app launch / reboot
+    private var entranceAnimActive = false
+    private var entranceAnimElapsed: TimeInterval = 0
+    private static let entranceAnimDuration: TimeInterval = 0.72
 
     // Finite-duration Apple-curve two-stage orthogonal choreography (zero asymptotic 1-px tail crawl,
     // zero mechanical corner stall, 120 Hz ProMotion while animating -> 30 Hz when settled):
@@ -241,15 +244,9 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         cardContent.alphaValue = 0
         cardContent.isHidden = true
 
-        stateBadge.wantsLayer = true
-        stateBadge.pixelRadius = 4
-        stateBadge.showRivets = false
-
-        stateBadgeDot.wantsLayer = true
+        trafficLightBadge.wantsLayer = true
 
         PixelFont.registerIfNeeded()
-        stateLabel.font = PixelFont.ofSize(12)
-        stateLabel.textColor = DarkPixelTheme.textPrimary
 
         toolLabel.font = PixelFont.ofSize(12)
         toolLabel.textColor = DarkPixelTheme.textSecondary
@@ -266,6 +263,9 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         elapsedLabel.usesSingleLineMode = true
 
         quotaBar.wantsLayer = true
+        quotaBar.onClick = { [weak self] in
+            self?.handleQuotaBarClick()
+        }
 
         // Seamless pure-monochrome carbon-black Apple Music bar (echoes outer notch unity!)
         musicBar.wantsLayer = true
@@ -316,9 +316,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         islandView.addSubview(pillDot)
         islandView.addSubview(heroCat)
 
-        cardContent.addSubview(stateBadge)
-        stateBadge.addSubview(stateBadgeDot)
-        stateBadge.addSubview(stateLabel)
+        cardContent.addSubview(trafficLightBadge)
         cardContent.addSubview(elapsedLabel)
         cardContent.addSubview(toolLabel)
         cardContent.addSubview(quotaBar)
@@ -449,7 +447,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         }
 
         var entries: [PixelMenuEntry] = [
-            .header(text: "NotchCat v\(ver) · \(snap.activeSource.shortLabel) · \(snap.state.label)", leftIcon: .heart, rightIcon: .leaf),
+            .header(text: "NotchCat v\(ver)", leftIcon: .heart, rightIcon: .leaf),
             .divider,
             .action(
                 id: "open",
@@ -686,7 +684,32 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             self?.panel.orderFrontRegardless()
             self?.wakeFromNap()
             self?.startFrameTimer()
+            self?.quotaTracker.refreshAntigravityQuotaIfNeeded()
+            self?.quotaTracker.refreshCodexPlanQuotaIfNeeded()
         }
+    }
+
+    /// Plays the cute drop-from-above entrance animation once the main run loop & WindowServer are ready,
+    /// guaranteeing the cat appears cleanly on launch/reboot without requiring the user to hover the notch.
+    func playStartupEntrance() {
+        guard !screenAsleep else { return }
+        repositionPanel()
+        panel.orderFrontRegardless()
+        guard !isExpanded else { return }
+        entranceAnimActive = true
+        entranceAnimElapsed = 0
+        wakeFromNap()
+        setRefreshMode(.high)
+        updateGeometry(widthRaw: widthVal, dropRaw: dropVal)
+        heroCat.needsDisplay = true
+    }
+
+    /// Safety visibility re-assertion after macOS login/reboot settles WindowServer floating levels.
+    func ensureVisibleOnNotch() {
+        guard !screenAsleep else { return }
+        repositionPanel()
+        panel.orderFrontRegardless()
+        heroCat.needsDisplay = true
     }
 
     private func handleActiveSpaceDidChange() {
@@ -848,8 +871,41 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
         let left = r0.minX + (r1.minX - r0.minX) * wt
         let right = r0.maxX + (r1.maxX - r0.maxX) * wt
-        let bottom = r0.minY + (r1.minY - r0.minY) * dtShape
+        let baseBottom = r0.minY + (r1.minY - r0.minY) * dtShape
         let top = Self.panelHeight
+
+        // Startup drop-in animation: resting black wing slides down from top screen edge while mini-cat drops & bounces in!
+        var entranceWingReveal: CGFloat = 1.0
+        var entranceCatDropY: CGFloat = 0.0
+        var entranceSX: CGFloat = 1.0
+        var entranceSY: CGFloat = 1.0
+        if entranceAnimActive && !isExpanded && wt < 0.01 && dt < 0.01 {
+            let t = CGFloat(min(1.0, max(0.0, entranceAnimElapsed / Self.entranceAnimDuration)))
+            let wingT = min(1.0, t / 0.34)
+            entranceWingReveal = cubicBezier(wingT, 0.16, 1.0, 0.30, 1.0)
+
+            let impactT: CGFloat = 0.38
+            if t < impactT {
+                // Free-fall from above the top edge of the MacBook notch under crisp gravity
+                let u = t / impactT
+                let fall = u * u
+                entranceCatDropY = (barHeight + 22.0) * (1.0 - fall)
+                // Slight vertical stretch while falling fast
+                entranceSX = 1.0 - 0.08 * u
+                entranceSY = 1.0 + 0.10 * u
+            } else {
+                // Playful springy squash-and-stretch landing bounce inside the notch!
+                let u = (t - impactT) / (1.0 - impactT)
+                let decay = CGFloat(exp(-Double(u) * 6.4))
+                let osc = CGFloat(cos(Double(u) * .pi * 2.5))
+                entranceSX = 1.0 + 0.22 * decay * osc
+                entranceSY = 1.0 - 0.20 * decay * osc
+                // Initial dip on impact followed by a joyful little rebound hop
+                let hop = CGFloat(sin(min(1.0, Double(u) / 0.45) * .pi)) * CGFloat(exp(-Double(u) * 3.0))
+                entranceCatDropY = -2.8 * decay * max(0, osc) + 4.5 * hop
+            }
+        }
+        let bottom = top - (top - baseBottom) * entranceWingReveal
 
         // Left ear breathes smoothly from 9pt (hardware notch match) -> 10.5pt (horizontal) -> 14pt (expanded card)
         let leftShoulder = Self.restingShoulder + 1.5 * wt + (Self.expandedShoulder - Self.restingShoulder - 1.5) * dt
@@ -913,13 +969,15 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         }
 
         let totalAngle = swayAngle + petWiggle
+        let combinedSX = petSX * entranceSX
+        let combinedSY = petSY * entranceSY
 
-        var catTransform = CATransform3DMakeTranslation(catOriginX, catOriginY + beatBounce + petLiftY, 0)
+        var catTransform = CATransform3DMakeTranslation(catOriginX, catOriginY + beatBounce + petLiftY + entranceCatDropY, 0)
         catTransform = CATransform3DScale(catTransform, s, s, 1.0)
-        if abs(petSX - 1.0) > 0.0005 || abs(petSY - 1.0) > 0.0005 {
+        if abs(combinedSX - 1.0) > 0.0005 || abs(combinedSY - 1.0) > 0.0005 {
             // Squash-and-stretch pivoted cleanly at paws bottom center (48, 4) in canonical 96×84 space
             catTransform = CATransform3DTranslate(catTransform, 48.0, 4.0, 0)
-            catTransform = CATransform3DScale(catTransform, petSX, petSY, 1.0)
+            catTransform = CATransform3DScale(catTransform, combinedSX, combinedSY, 1.0)
             catTransform = CATransform3DTranslate(catTransform, -48.0, -4.0, 0)
         }
         if abs(totalAngle) > 0.0005 {
@@ -936,7 +994,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             height: Self.catCanonicalHeight * s
         )
 
-        let settledEndpoint = !animActive && !petAnimActive && musicSwayIntensity < 0.005
+        let settledEndpoint = !animActive && !petAnimActive && !entranceAnimActive && musicSwayIntensity < 0.005
             && (s <= Self.catRestingScale + 0.001 || s >= 0.999)
 
         CATransaction.begin()
@@ -951,8 +1009,8 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         heroCat.alphaValue = 1.0
         heroCat.isHidden = false
 
-        // Resting pixel LED gem fades cleanly out as the card expands (stateBadgeDot takes over inside card).
-        let dotAlpha: CGFloat = dt > 0.04 ? 0 : max(0, min(1, 1.0 - wt * 1.8))
+        // Resting pixel LED gem fades cleanly out as the card expands (trafficLightBadge takes over inside card).
+        let dotAlpha: CGFloat = (dt > 0.04 ? 0 : max(0, min(1, 1.0 - wt * 1.8))) * entranceWingReveal
         pillDot.frame = NSRect(x: floor(notchLeftLocalX - 10), y: floor(barCenterY - 3), width: 6, height: 6)
         pillDot.alphaValue = dotAlpha
         pillDot.isHidden = dotAlpha < 0.02
@@ -969,18 +1027,15 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         cardContent.isHidden = contentAlpha < 0.02
 
         // Top section (clean monochrome HUD directly on #000000, zero box-on-box clutter):
-        // Row 1: [● 状态徽章]             AGY · 00:42
+        // Row 1: [● ● ● 状态]              00:42  (animated 3-lamp pixel traffic light)
         // Row 2: ▸ 当前活动
-        // Row 3: 今日  ■■□□□□□□  1轮 27s  (frameless pixel bar)
+        // Row 3: 5h  ■■■■■□□□□□  82%  (frameless pixel quota bar)
         let sideMargin: CGFloat = 14
         let rightEdge = cardW - sideMargin
         let hudX: CGFloat = 120
         let hudW = rightEdge - hudX
-        setFrameIfNeeded(stateBadge, NSRect(x: hudX, y: floor(contentH - 36), width: 76, height: 22))
-        setFrameIfNeeded(stateBadgeDot, NSRect(x: 8, y: 8, width: 6, height: 6))
-        setFrameIfNeeded(stateLabel, NSRect(x: 18, y: 3.5, width: 52, height: 15))
-
-        setFrameIfNeeded(elapsedLabel, NSRect(x: hudX + 80, y: floor(contentH - 32.5), width: hudW - 80, height: 15))
+        setFrameIfNeeded(trafficLightBadge, NSRect(x: hudX, y: floor(contentH - 36), width: 108, height: 22))
+        setFrameIfNeeded(elapsedLabel, NSRect(x: hudX + 112, y: floor(contentH - 32.5), width: hudW - 112, height: 15))
 
         setFrameIfNeeded(toolLabel, NSRect(x: hudX, y: floor(contentH - 61), width: hudW, height: 18))
         setFrameIfNeeded(quotaBar, NSRect(x: hudX, y: floor(contentH - 84), width: hudW, height: 16))
@@ -1023,6 +1078,10 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
     private func setExpanded(_ expand: Bool, silent: Bool = false) {
         guard expand != isExpanded else { return }
+        if expand && entranceAnimActive {
+            entranceAnimActive = false
+            entranceAnimElapsed = 0
+        }
         isExpanded = expand
         hoverOpenWork?.cancel(); hoverOpenWork = nil
         hoverCloseWork?.cancel(); hoverCloseWork = nil
@@ -1128,7 +1187,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     }
 
     private func startFrameTimer() {
-        setRefreshMode((animActive || petAnimActive) ? .high : .normal)
+        setRefreshMode((animActive || petAnimActive || entranceAnimActive) ? .high : .normal)
     }
 
     private func setFrameRate(high: Bool) {
@@ -1200,7 +1259,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             heroCat.isSleeping = false
         }
         if refreshMode == .nap && !screenAsleep {
-            setRefreshMode((animActive || petAnimActive) ? .high : .normal)
+            setRefreshMode((animActive || petAnimActive || entranceAnimActive) ? .high : .normal)
         }
     }
 
@@ -1242,7 +1301,18 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
                 widthVal = widthTarget
                 dropVal = dropTarget
                 animActive = false
-                if !petAnimActive { setFrameRate(high: false) }
+                if !petAnimActive && !entranceAnimActive { setFrameRate(high: false) }
+            }
+            needsGeometryRefresh = true
+        }
+
+        if entranceAnimActive {
+            entranceAnimElapsed += dt
+            if entranceAnimElapsed >= Self.entranceAnimDuration {
+                entranceAnimActive = false
+                entranceAnimElapsed = 0
+                panel.orderFrontRegardless()
+                if !animActive && !petAnimActive { setFrameRate(high: false) }
             }
             needsGeometryRefresh = true
         }
@@ -1252,7 +1322,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             if petAnimElapsed >= Self.petAnimDuration {
                 petAnimActive = false
                 petAnimElapsed = 0
-                if !animActive { setFrameRate(high: false) }
+                if !animActive && !entranceAnimActive { setFrameRate(high: false) }
             }
             needsGeometryRefresh = true
         }
@@ -1296,8 +1366,15 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             handleHoverChange(inside: hit)
         }
 
+        if isExpanded && dropVal > 0.15 && !cardContent.isHidden {
+            trafficLightBadge.step(dt: dt)
+            if quotaBar.isRefreshing {
+                quotaBar.stepRefreshAnim(dt: dt)
+            }
+        }
+
         let canNap = (store.snapshot.state == .idle)
-            && !isExpanded && !animActive && !petAnimActive
+            && !isExpanded && !animActive && !petAnimActive && !entranceAnimActive
             && !isMenuOpen && !music.info.isPlaying && !pointerInside
 
         if canNap && (now - lastMouseMoveAt) >= Self.restNapDelay {
@@ -1379,19 +1456,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         }
         heroCat.state = snapshot.state
         heroCat.activeSource = snapshot.activeSource
-        let dotColor = dotNSColor(for: snapshot.state)
-        stateBadgeDot.ledColor = dotColor
-        if snapshot.state == .idle {
-            stateBadge.fillColor = DarkPixelTheme.surface
-            stateBadge.borderColor = DarkPixelTheme.border
-            stateBadge.topHighlightColor = DarkPixelTheme.surfaceTopHi
-        } else {
-            stateBadge.fillColor = dotColor.withAlphaComponent(0.11)
-            stateBadge.borderColor = dotColor.withAlphaComponent(0.38)
-            stateBadge.topHighlightColor = dotColor.withAlphaComponent(0.20)
-        }
-        stateBadge.bottomShadeColor = DarkPixelTheme.surfaceBottomLo
-        stateLabel.stringValue = snapshot.state.label
+        trafficLightBadge.state = snapshot.state
         openButton.title = snapshot.activeSource.openButtonTitle
         openButton.pixelIcon = (snapshot.activeSource == .codex) ? .chatgpt : .antigravity
         openButton.isEnabled = (snapshot.activeSource.resolveAppURL() != nil)
@@ -1476,10 +1541,21 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     }
 
     private func refreshQuotaBar() {
-        quotaBar.display = quotaTracker.display(for: store.snapshot.activeSource)
+        let src = store.snapshot.activeSource
+        quotaBar.display = quotaTracker.display(for: src)
+        quotaBar.isRefreshing = quotaTracker.isRefreshing(for: src)
         if pixelMenu.isOpen {
             pixelMenu.updateEntries(buildPixelMenuEntries())
         }
+    }
+
+    private func handleQuotaBarClick() {
+        let src = store.snapshot.activeSource
+        if !screenAsleep {
+            sounds.play(.open, volumeScale: 0.45)
+        }
+        quotaTracker.refreshNow(for: src)
+        refreshQuotaBar()
     }
 
     private func quotaWindowMenuTitle(for window: QuotaWindowPreference, source: AgentSource) -> String {
@@ -1657,6 +1733,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             musicNextButton.setHovered(false)
             musicArtworkView.setHovered(false)
             updateBannerView.updateHover(pointInPanel: .zero, active: false)
+            quotaBar.setHovered(false)
             quotaTooltip.hide()
             return
         }
@@ -1669,6 +1746,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         updateBannerView.updateHover(pointInPanel: ptInPanel, active: isUpdateBannerVisible)
 
         let hoveringQuota = !isMenuOpen && quotaBar.bounds.insetBy(dx: -2, dy: -3).contains(quotaBar.convert(ptInPanel, from: nil))
+        quotaBar.setHovered(hoveringQuota)
         if hoveringQuota {
             let barInWin = quotaBar.convert(quotaBar.bounds, to: nil)
             let barOnScreen = panel.convertToScreen(barInWin)
@@ -1688,7 +1766,8 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         var interactiveViews: [NSView] = [
             openButton,
             musicPrevButton, musicPlayPauseButton, musicNextButton,
-            musicArtworkView
+            musicArtworkView,
+            quotaBar
         ]
         if isUpdateBannerVisible {
             interactiveViews.append(contentsOf: updateBannerView.interactiveButtons)

@@ -39,10 +39,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.panelController = NotchCatPanelController(store: store, updateManager: updater, quotaTracker: quotaTracker)
 
         DispatchQueue.main.async { [weak self] in
+            self?.panelController?.playStartupEntrance()
             self?.updateManager?.notifyMainRunLoopReady()
             self?.updateManager?.start()
             self?.quotaTracker.refreshAntigravityQuotaIfNeeded()
             self?.quotaTracker.refreshCodexPlanQuotaIfNeeded()
+        }
+
+        // Safety re-assertions after macOS reboot/login settles WindowServer & network routes
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.panelController?.ensureVisibleOnNotch()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) { [weak self] in
+            self?.quotaTracker.refreshAntigravityQuotaIfNeeded()
         }
     }
 

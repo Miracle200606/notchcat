@@ -31,8 +31,8 @@ enum QuotaWindowPreference: String, CaseIterable {
 }
 
 /// Parsed live subscription quota snapshot returned by official `agy usage --json`.
-struct AntigravityQuotaSample: Equatable {
-    struct Bucket: Equatable {
+struct AntigravityQuotaSample: Equatable, Codable {
+    struct Bucket: Equatable, Codable {
         let id: String
         let groupName: String
         let window: String            // "5h" | "weekly" | ...
@@ -117,11 +117,15 @@ final class AgentQuotaTracker {
     var networkAllowed: () -> Bool = { true }
 
     private static let agyStatsKey = "NotchCatAgyDailyStatsV1"
+    private static let agyQuotaCacheKey = "NotchCatAgyQuotaCacheV1"
+    private static let agyQuotaCacheMaxAge: TimeInterval = 12 * 3600.0
     private static let appServerMinInterval: TimeInterval = 300.0
     private static let appServerAuthBackoff: TimeInterval = 900.0
     private static let agyMinInterval: TimeInterval = 300.0
     private static let agyPostTurnMinInterval: TimeInterval = 60.0
-    private static let agyErrorBackoff: TimeInterval = 600.0
+    private static let agyInitialErrorBackoff: TimeInterval = 15.0
+    private static let agyCachedErrorBackoff: TimeInterval = 120.0
+    private static let agyFetchTimeout: TimeInterval = 22.0
 
     private var codexUsage: CodexUsageSample?
     private var lastAppServerFetchAt: Date = .distantPast
@@ -129,6 +133,7 @@ final class AgentQuotaTracker {
     private var appServerInFlight = false
 
     private var agyQuota: AntigravityQuotaSample?
+    private var hasLiveAgyQuotaThisSession = false
     private var lastAgyFetchAt: Date = .distantPast
     private var agyErrorAt: Date?
     private var agyFetchInFlight = false
@@ -155,6 +160,7 @@ final class AgentQuotaTracker {
         self.preferredWindow = persistStats ? QuotaWindowPreference.saved : .fiveHour
         if persistStats {
             loadAgyDailyStats()
+            loadAgyQuotaCache()
         }
     }
 
@@ -212,9 +218,32 @@ final class AgentQuotaTracker {
     }
 
     func updateAntigravityQuota(_ sample: AntigravityQuotaSample) {
-        guard sample != agyQuota else { return }
+        hasLiveAgyQuotaThisSession = true
+        let changed = (sample != agyQuota)
         agyQuota = sample
-        onChange?()
+        if persistStats {
+            saveAgyQuotaCache(sample)
+        }
+        if changed {
+            onChange?()
+        }
+    }
+
+    func isRefreshing(for source: AgentSource) -> Bool {
+        switch source {
+        case .antigravity: return agyFetchInFlight
+        case .codex:       return appServerInFlight
+        }
+    }
+
+    /// Triggers an immediate manual quota refresh (bypassing throttle & error backoff, still gated by `networkAllowed`).
+    func refreshNow(for source: AgentSource) {
+        switch source {
+        case .antigravity:
+            refreshAntigravityQuotaIfNeeded(forceRetry: true)
+        case .codex:
+            refreshCodexPlanQuotaIfNeeded(forceRetry: true)
+        }
     }
 
     /// Opportunistically queries official `agy usage --json` in the background.
@@ -222,21 +251,33 @@ final class AgentQuotaTracker {
     /// - Propagates active macOS system proxy (`HTTP_PROXY`/`HTTPS_PROXY`/`socks5h://`) to prevent
     ///   proxy/DNS leakage from Go CLI child processes launched by a GUI app.
     /// - Runs in `NSTemporaryDirectory()` so `agy` never scans workspace files or sends repo context.
-    func refreshAntigravityQuotaIfNeeded(afterTurn: Bool = false) {
+    func refreshAntigravityQuotaIfNeeded(afterTurn: Bool = false, forceRetry: Bool = false) {
         guard networkAllowed() else { return }
         guard !agyFetchInFlight else { return }
         let now = Date()
-        if let errAt = agyErrorAt, now.timeIntervalSince(errAt) < Self.agyErrorBackoff {
-            return
+        if !forceRetry, let errAt = agyErrorAt {
+            let backoff = hasLiveAgyQuotaThisSession ? Self.agyCachedErrorBackoff : Self.agyInitialErrorBackoff
+            if now.timeIntervalSince(errAt) < backoff {
+                return
+            }
         }
-        let minInterval = afterTurn ? Self.agyPostTurnMinInterval : Self.agyMinInterval
-        if now.timeIntervalSince(lastAgyFetchAt) < minInterval {
-            return
+        if !forceRetry {
+            let minInterval: TimeInterval
+            if !hasLiveAgyQuotaThisSession {
+                // Before first live fetch succeeds after reboot, allow prompt retries on expand.
+                minInterval = Self.agyInitialErrorBackoff
+            } else {
+                minInterval = afterTurn ? Self.agyPostTurnMinInterval : Self.agyMinInterval
+            }
+            if now.timeIntervalSince(lastAgyFetchAt) < minInterval {
+                return
+            }
         }
         guard let agyPath = Self.findAgyExecutable() else { return }
 
         agyFetchInFlight = true
         lastAgyFetchAt = now
+        onChange?()
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let sample = Self.fetchAgyUsage(agyPath: agyPath)
             DispatchQueue.main.async { [weak self] in
@@ -247,6 +288,7 @@ final class AgentQuotaTracker {
                     self.updateAntigravityQuota(sample)
                 } else {
                     self.agyErrorAt = Date()
+                    self.onChange?()
                 }
             }
         }
@@ -254,20 +296,21 @@ final class AgentQuotaTracker {
 
     /// Opportunistically queries official `codex app-server` `account/rateLimits/read` in the background
     /// (throttled, proxy-safe, gated by `networkAllowed()`, silent on custom providers).
-    func refreshCodexPlanQuotaIfNeeded() {
+    func refreshCodexPlanQuotaIfNeeded(forceRetry: Bool = false) {
         guard networkAllowed() else { return }
         guard !appServerInFlight else { return }
         let now = Date()
-        if let authFail = appServerAuthMissingAt, now.timeIntervalSince(authFail) < Self.appServerAuthBackoff {
+        if !forceRetry, let authFail = appServerAuthMissingAt, now.timeIntervalSince(authFail) < Self.appServerAuthBackoff {
             return
         }
-        if now.timeIntervalSince(lastAppServerFetchAt) < Self.appServerMinInterval {
+        if !forceRetry, now.timeIntervalSince(lastAppServerFetchAt) < Self.appServerMinInterval {
             return
         }
         guard let codexPath = Self.findCodexExecutable() else { return }
 
         appServerInFlight = true
         lastAppServerFetchAt = now
+        onChange?()
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let result = Self.fetchAppServerRateLimits(codexPath: codexPath)
             DispatchQueue.main.async { [weak self] in
@@ -279,8 +322,9 @@ final class AgentQuotaTracker {
                     self.updateCodexUsage(sample)
                 case .authRequired:
                     self.appServerAuthMissingAt = Date()
+                    self.onChange?()
                 case .unavailable:
-                    break
+                    self.onChange?()
                 }
             }
         }
@@ -311,6 +355,9 @@ final class AgentQuotaTracker {
                 else { tone = .danger }
 
                 var lines: [String] = []
+                if let countdown = Self.formatResetCountdown(chosen.window.resetsAt) {
+                    lines.append("重置倒计时：\(countdown)（\(chosen.badge)）")
+                }
                 if let w5 = usage.fiveHour {
                     lines.append("Codex 5h：剩 \(w5.remainingPercent)%\(Self.formatResetSuffix(w5.resetsAt))")
                 }
@@ -381,6 +428,9 @@ final class AgentQuotaTracker {
             let badge = (primary.window == "5h") ? "5h" : "7d"
 
             var lines: [String] = []
+            if let countdown = Self.formatResetCountdown(primary.resetTime) {
+                lines.append("重置倒计时：\(countdown)（\(badge)）")
+            }
             if let g5 = quota.geminiFiveHour {
                 lines.append("Gemini 5h：剩 \(g5.remainingPercent)%\(Self.formatResetSuffix(g5.resetTime))")
             }
@@ -395,6 +445,9 @@ final class AgentQuotaTracker {
             }
             if turns > 0 {
                 lines.append("今日对话：\(turns) 轮 · 累计 \(Self.formatLongDuration(agySecondsToday))")
+            }
+            if networkAllowed() {
+                lines.append(agyFetchInFlight ? "正在刷新额度…" : "点击额度条立即刷新")
             }
 
             return AgentQuotaDisplay(
@@ -566,7 +619,7 @@ final class AgentQuotaTracker {
         defer { if process.isRunning { process.terminate() } }
 
         let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 10.0, execute: timeout)
+        DispatchQueue.global().asyncAfter(deadline: .now() + agyFetchTimeout, execute: timeout)
         defer { timeout.cancel() }
 
         let data = output.fileHandleForReading.readDataToEndOfFile()
@@ -729,6 +782,23 @@ final class AgentQuotaTracker {
         ], forKey: Self.agyStatsKey)
     }
 
+    /// Persists ONLY non-sensitive numeric quota fractions & reset timestamps (zero emails/tokens)
+    /// so restarting macOS/NotchCat displays the latest known quota immediately while refreshing.
+    private func loadAgyQuotaCache() {
+        guard let data = UserDefaults.standard.data(forKey: Self.agyQuotaCacheKey),
+              let cached = try? JSONDecoder().decode(AntigravityQuotaSample.self, from: data),
+              Date().timeIntervalSince(cached.updatedAt) < Self.agyQuotaCacheMaxAge else {
+            return
+        }
+        agyQuota = cached
+    }
+
+    private func saveAgyQuotaCache(_ sample: AntigravityQuotaSample) {
+        if let data = try? JSONEncoder().encode(sample) {
+            UserDefaults.standard.set(data, forKey: Self.agyQuotaCacheKey)
+        }
+    }
+
     private static func formatTokens(_ n: Int) -> String {
         if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000.0) }
         if n >= 1_000 { return String(format: "%.1fK", Double(n) / 1_000.0) }
@@ -750,20 +820,41 @@ final class AgentQuotaTracker {
         return m > 0 ? "\(m)m \(s)s" : "\(s)s"
     }
 
+    /// Standalone friendly Chinese reset countdown (e.g. "4小时53分后重置" / "6天21小时后重置").
+    static func formatResetCountdown(_ date: Date?, now: Date = Date()) -> String? {
+        guard let date else { return nil }
+        let rem = Int(date.timeIntervalSince(now))
+        if rem <= 0 { return "即将重置" }
+        let days = rem / 86_400
+        let hours = (rem % 86_400) / 3600
+        let mins = (rem % 3600) / 60
+        if days > 0 {
+            return hours > 0 ? "\(days)天\(hours)小时后重置" : "\(days)天后重置"
+        }
+        if hours > 0 {
+            return mins > 0 ? "\(hours)小时\(mins)分后重置" : "\(hours)小时后重置"
+        }
+        return "\(max(1, mins))分钟后重置"
+    }
+
     private static func formatResetSuffix(_ date: Date?) -> String {
-        guard let date else { return "" }
-        let rem = max(0, Int(date.timeIntervalSinceNow))
-        if rem <= 0 { return "" }
-        let h = rem / 3600
-        let m = (rem % 3600) / 60
-        if h >= 24 { return "（\(h / 24)d\(h % 24)h 后重置）" }
-        if h > 0 { return "（\(h)h\(m)m 后重置）" }
-        return "（\(max(1, m))m 后重置）"
+        guard let countdown = formatResetCountdown(date) else { return "" }
+        return "（\(countdown)）"
     }
 }
 
-/// Frameless, notch-native monochrome pixel energy/quota bar sitting cleanly on `#000000`.
+/// Frameless, interactive monochrome pixel energy/quota bar sitting cleanly on `#000000`.
+/// Clicking the bar immediately triggers a fresh quota fetch with a crisp scanning shimmer.
 final class PixelQuotaBarView: NSView {
+    var onClick: (() -> Void)?
+    var isRefreshing: Bool = false {
+        didSet {
+            if isRefreshing != oldValue {
+                if !isRefreshing { refreshPhase = 0 }
+                needsDisplay = true
+            }
+        }
+    }
     var display: AgentQuotaDisplay = AgentQuotaDisplay(
         badgeText: "今日",
         valueText: "0轮",
@@ -780,7 +871,42 @@ final class PixelQuotaBarView: NSView {
         }
     }
 
+    private var isHovered = false
+    private var isPressed = false
+    private var refreshPhase: Double = 0
+
     override var isOpaque: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    func setHovered(_ hovered: Bool) {
+        guard hovered != isHovered else { return }
+        isHovered = hovered
+        needsDisplay = true
+    }
+
+    func stepRefreshAnim(dt: TimeInterval) {
+        guard isRefreshing else { return }
+        refreshPhase += dt
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isPressed = true
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        let inside = bounds.insetBy(dx: -4, dy: -4).contains(local)
+        isPressed = false
+        needsDisplay = true
+        if inside {
+            onClick?()
+        }
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -820,23 +946,30 @@ final class PixelQuotaBarView: NSView {
             textTint = DarkPixelTheme.textMuted
         }
 
-        // Left compact label ("5h" / "CTX" / "今日") directly on #000000
+        let pressShiftY: CGFloat = isPressed ? -1.0 : 0.0
+        let leftColor = isHovered ? NSColor(calibratedWhite: 0.74, alpha: 1.0) : DarkPixelTheme.textMuted
+        let rightColor = isRefreshing
+            ? NSColor(calibratedWhite: 0.88, alpha: 1.0)
+            : (isHovered ? .white : textTint)
+
+        // Left compact label ("5h" / "7d" / "CTX" / "今日") directly on #000000
         let labelFont = PixelFont.ofSize(11)
         let leftStr = NSAttributedString(string: display.badgeText, attributes: [
             .font: labelFont,
-            .foregroundColor: DarkPixelTheme.textMuted
+            .foregroundColor: leftColor
         ])
         let leftSize = leftStr.size()
-        leftStr.draw(at: NSPoint(x: 0, y: floor((h - leftSize.height) / 2.0) - 0.5))
+        leftStr.draw(at: NSPoint(x: 0, y: floor((h - leftSize.height) / 2.0) - 0.5 + pressShiftY))
 
-        // Right value label ("84%" / "1轮 27s") flush right
-        let rightStr = NSAttributedString(string: display.valueText, attributes: [
+        // Right value label ("92%" / "刷新中" / "1轮 27s") flush right
+        let shownRightText = isRefreshing ? "刷新中" : display.valueText
+        let rightStr = NSAttributedString(string: shownRightText, attributes: [
             .font: labelFont,
-            .foregroundColor: textTint
+            .foregroundColor: rightColor
         ])
         let rightSize = rightStr.size()
         let rightX = floor(w - rightSize.width)
-        rightStr.draw(at: NSPoint(x: rightX, y: floor((h - rightSize.height) / 2.0) - 0.5))
+        rightStr.draw(at: NSPoint(x: rightX, y: floor((h - rightSize.height) / 2.0) - 0.5 + pressShiftY))
 
         // Sleek frameless pixel block track in the center
         let barLeft = ceil(leftSize.width + 6)
@@ -850,21 +983,28 @@ final class PixelQuotaBarView: NSView {
         let totalBarW = CGFloat(count) * blockW + CGFloat(count - 1) * gap
         let startX = barLeft + floor((availW - totalBarW) / 2.0)
         let blockH: CGFloat = 6
-        let blockY = floor((h - blockH) / 2.0)
+        let blockY = floor((h - blockH) / 2.0) + pressShiftY
         let filled = Int((max(0, min(1, display.fillRatio)) * Double(count)).rounded())
+        let scanIdx = isRefreshing ? (Int(refreshPhase * 11.0) % count) : -1
 
         ctx.saveGState()
         ctx.setShouldAntialias(false)
         for i in 0..<count {
             let bx = startX + CGFloat(i) * (blockW + gap)
             let rect = CGRect(x: bx, y: blockY, width: blockW, height: blockH)
-            if i < filled {
-                ctx.setFillColor(fillCol.cgColor)
+            if isRefreshing && (i == scanIdx || i == (scanIdx + count - 1) % count) {
+                let bright = (i == scanIdx)
+                ctx.setFillColor(NSColor(calibratedWhite: bright ? 0.92 : 0.48, alpha: 1.0).cgColor)
+                ctx.fill(rect)
+            } else if i < filled {
+                let baseCol = isHovered ? (fillCol.blended(withFraction: 0.14, of: .white) ?? fillCol) : fillCol
+                ctx.setFillColor(baseCol.cgColor)
                 ctx.fill(rect)
                 ctx.setFillColor(hiCol.cgColor)
                 ctx.fill(CGRect(x: bx, y: blockY + blockH - 1, width: blockW, height: 1))
             } else {
-                ctx.setFillColor(NSColor(calibratedWhite: 0.14, alpha: 1.0).cgColor)
+                let emptyWhite: CGFloat = isHovered ? 0.19 : 0.14
+                ctx.setFillColor(NSColor(calibratedWhite: emptyWhite, alpha: 1.0).cgColor)
                 ctx.fill(rect)
             }
         }
@@ -922,10 +1062,13 @@ final class PixelQuotaTooltipPanel {
             let totalCount = lines.count
 
             for (idx, line) in lines.enumerated() {
-                let isDaily = line.hasPrefix("今日") || line.hasPrefix("上下文")
-                let isActive = !activePrefix.isEmpty && line.contains(activePrefix) && idx < 2
+                let isResetHeader = line.hasPrefix("重置倒计时：")
+                let isDaily = line.hasPrefix("今日") || line.hasPrefix("上下文") || line.hasPrefix("点击额度条") || line.hasPrefix("正在刷新")
+                let isActive = !activePrefix.isEmpty && line.contains(activePrefix) && !isResetHeader && idx <= 2
                 let color: NSColor
-                if isActive {
+                if isResetHeader {
+                    color = NSColor(calibratedRed: 0.99, green: 0.84, blue: 0.44, alpha: 1.0)
+                } else if isActive {
                     color = NSColor(calibratedWhite: 0.96, alpha: 1.0)
                 } else if isDaily {
                     color = NSColor(calibratedWhite: 0.58, alpha: 1.0)
