@@ -335,6 +335,128 @@ struct UIMotionTestRunner {
             expect(c3.text == "正在 编辑代码", "Expected '正在 编辑代码', got \(c3.text)")
         }
 
+        // Helper to render an NSView at 1x into an RGBA NSBitmapImageRep and inspect pixel luminance
+        func renderBitmap1x(_ view: NSView) -> NSBitmapImageRep? {
+            let w = Int(ceil(view.bounds.width))
+            let h = Int(ceil(view.bounds.height))
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ), let gctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = gctx
+            view.draw(view.bounds)
+            NSGraphicsContext.restoreGraphicsState()
+            return rep
+        }
+
+        func pixelLuminance(_ rep: NSBitmapImageRep, viewX: Int, viewY: Int) -> Double {
+            // NSBitmapImageRep colorAt(x:y:) uses top-down y (0 = top), whereas non-flipped NSView uses bottom-up y
+            let bmpY = rep.pixelsHigh - 1 - viewY
+            guard viewX >= 0, viewX < rep.pixelsWide, bmpY >= 0, bmpY < rep.pixelsHigh,
+                  let c = rep.colorAt(x: viewX, y: bmpY)?.usingColorSpace(.sRGB) else { return 0 }
+            return 0.2126 * Double(c.redComponent) + 0.7152 * Double(c.greenComponent) + 0.0722 * Double(c.blueComponent)
+        }
+
+        runTest("ReviewFix.UnhoveredOrFastClickDrawsWhiteFlashBand") {
+            let entries: [PixelMenuEntry] = [
+                .header(text: "NotchCat v1.3.5"),
+                .divider,
+                .action(id: "open", title: "打开 Antigravity", icon: .antigravity),
+            ]
+            let view = PixelMenuContentView(entries: entries, width: 236, isSubmenu: false)
+            // Fast click at t = 0.04s WITHOUT prior mouseMoved hover!
+            view.advanceTimelineForTesting(dt: 0.04)
+            let h = view.preferredSize.height
+            let rowMidY = h - 8 - 24 - 9 - 12
+            if let ev = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: NSPoint(x: 90, y: rowMidY),
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 1.0
+            ) {
+                view.mouseDown(with: ev)
+            }
+            // Fast-forward to full opacity (or measure bright background relative to reveal alpha)
+            view.advanceTimelineForTesting(dt: 0.25)
+            guard let rep = renderBitmap1x(view) else {
+                expect(false, "Failed to render bitmap")
+                return
+            }
+            // Sample right-side blank background inside the clicked action row (x = 200, y = Int(rowMidY)):
+            // must show the bright #F1F1F1 white flash keycap (luminance > 0.80), NOT #131313 carbon black!
+            let bgLum = pixelLuminance(rep, viewX: 200, viewY: Int(rowMidY))
+            expect(bgLum > 0.80, "Expected white click-flash keycap (>0.80) on unhovered/fast click, got \(bgLum)")
+        }
+
+        runTest("ReviewFix.CheckedIconHasCrispCheckmarkContrast") {
+            let entries: [PixelMenuEntry] = [
+                .action(id: "chk", title: "自动切换", icon: .star, checked: true),
+            ]
+            let view = PixelMenuContentView(entries: entries, width: 236, isSubmenu: false)
+            view.advanceTimelineForTesting(dt: 0.50)
+            guard let rep = renderBitmap1x(view) else {
+                expect(false, "Failed to render bitmap")
+                return
+            }
+            // Row 0 spans y = [8, 32], midY = 20; 7x7 .checkOn sits at x = 6 + 15 = 21..27, y = 16..22
+            // Top border pixel (c=0, r=0 -> viewX=21, viewY=22) is '1' (checkmark/frame);
+            // Upper-left interior (c=1, r=1 -> viewX=22, viewY=21) is '2' (interior fill).
+            let strokeLum = pixelLuminance(rep, viewX: 21, viewY: 22)
+            let interiorLum = pixelLuminance(rep, viewX: 22, viewY: 21)
+            expect(strokeLum - interiorLum >= 0.35, "Expected crisp checkmark contrast (stroke - interior >= 0.35), got stroke=\(strokeLum), interior=\(interiorLum)")
+        }
+
+        runTest("ReviewFix.LargeActionIconCenteredWithCleanTextGap") {
+            let entries: [PixelMenuEntry] = [
+                .action(id: "open", title: "打开 Antigravity", icon: .antigravity),
+            ]
+            let view = PixelMenuContentView(entries: entries, width: 236, isSubmenu: false)
+            view.advanceTimelineForTesting(dt: 0.50)
+            guard let rep = renderBitmap1x(view) else {
+                expect(false, "Failed to render bitmap")
+                return
+            }
+            // Between the 11x11 .antigravity icon (ending at viewX <= 30) and action text (starting at viewX >= 35),
+            // columns 31, 32, 33 must be clean dark background (< 0.15 luminance) across the entire row height!
+            var maxGapLum = 0.0
+            for gx in 31...33 {
+                for gy in 10...30 {
+                    maxGapLum = max(maxGapLum, pixelLuminance(rep, viewX: gx, viewY: gy))
+                }
+            }
+            expect(maxGapLum < 0.15, "Expected >= 3px clean dark gap between 11x11 icon and text, got maxGapLum=\(maxGapLum)")
+        }
+
+        runTest("ReviewFix.ReduceMotionInitialRenderNotBlank") {
+            let entries: [PixelMenuEntry] = [
+                .header(text: "NotchCat v1.3.5"),
+                .divider,
+                .action(id: "open", title: "打开 Antigravity", icon: .antigravity),
+                .volumeBar(percent: 70, isMuted: false, onToggleMute: {}, onChange: { _ in }),
+            ]
+            // Simulate frame-0 panel.displayIfNeeded() under Reduce Motion BEFORE any timer tick or hover!
+            let view = PixelMenuContentView(entries: entries, width: 236, isSubmenu: false, reduceMotion: true)
+            expect(view.shimmerProgress == nil, "Reduce motion must suppress border shimmer immediately from init")
+            guard let rep = renderBitmap1x(view) else {
+                expect(false, "Failed to render Reduce Motion menu bitmap")
+                return
+            }
+            var maxInteriorLum = 0.0
+            for y in 12..<Int(view.preferredSize.height - 12) {
+                for x in 16..<220 {
+                    maxInteriorLum = max(maxInteriorLum, pixelLuminance(rep, viewX: x, viewY: y))
+                }
+            }
+            expect(maxInteriorLum > 0.85, "Reduce motion frame-0 render must draw bright menu text/icons immediately, got \(maxInteriorLum)")
+        }
+
         print("Total assertions: \(totalTests), Failed: \(failedTests)")
         exit(failedTests == 0 ? 0 : 1)
     }

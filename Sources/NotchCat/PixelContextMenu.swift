@@ -112,9 +112,9 @@ final class PixelContextMenu: NSObject {
         self.anchorPoint = screenPoint
         self.isOpen = true
 
+        content.startMicroMotion()
         panel.displayIfNeeded()
         panel.orderFrontRegardless()
-        content.startMicroMotion()
         animateIn(content: content, pivot: pivot, offsetX: 0, offsetY: 0, isSubmenu: false)
 
         installMonitors()
@@ -222,9 +222,9 @@ final class PixelContextMenu: NSObject {
         subView = content
         subPanel = panel
 
+        content.startMicroMotion()
         panel.displayIfNeeded()
         panel.orderFrontRegardless()
-        content.startMicroMotion()
         animateIn(content: content, pivot: pivot, offsetX: openedLeft ? 10 : -10, offsetY: 0, isSubmenu: true)
     }
 
@@ -587,10 +587,19 @@ final class PixelMenuContentView: NSView {
         return NSSize(width: fixedWidth, height: totalH)
     }
 
-    init(entries: [PixelMenuEntry], width: CGFloat, isSubmenu: Bool) {
+    init(
+        entries: [PixelMenuEntry],
+        width: CGFloat,
+        isSubmenu: Bool,
+        reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    ) {
         self.entries = entries
         self.fixedWidth = width
         self.isSubmenu = isSubmenu
+        self.reduceMotionActive = reduceMotion
+        if reduceMotion {
+            self.openElapsed = 10.0
+        }
         super.init(frame: NSRect(origin: .zero, size: NSSize(width: width, height: 100)))
         syncLocalVolume()
         recomputeLayout()
@@ -610,9 +619,10 @@ final class PixelMenuContentView: NSView {
 
     func startMicroMotion() {
         guard microTimer == nil else { return }
-        reduceMotionActive = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if reduceMotionActive {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && !reduceMotionActive {
+            reduceMotionActive = true
             openElapsed = 10.0
+            needsDisplay = true
         }
         lastMicroTime = ProcessInfo.processInfo.systemUptime
         let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
@@ -782,12 +792,18 @@ final class PixelMenuContentView: NSView {
                 onHoverSubmenuTrigger?(rowRects[idx])
                 return
             }
+            hoveredIndex = idx
+            visualHoverY = rowRects[idx].minY
+            visualHoverAlpha = 1.0
             clickedIndex = idx
             needsDisplay = true
             onDismiss?()
             handler?()
 
         case .breedOption(_, _, let handler):
+            hoveredIndex = idx
+            visualHoverY = rowRects[idx].minY
+            visualHoverAlpha = 1.0
             clickedIndex = idx
             needsDisplay = true
             onDismiss?()
@@ -848,8 +864,19 @@ final class PixelMenuContentView: NSView {
 
         PixelFont.registerIfNeeded()
 
-        // Smooth gliding dark-keycap hover highlight band behind all menu rows
-        if let hoverY = visualHoverY, visualHoverAlpha > 0.02 {
+        // Smooth gliding dark-keycap hover highlight (or guaranteed row-locked white click-flash band!)
+        let innerW = fixedWidth - Self.framePad * 2
+        if let cIdx = clickedIndex, cIdx < rowRects.count {
+            let cReveal = Self.rowRevealState(index: cIdx, elapsed: openElapsed, reduceMotion: reduceMotionActive)
+            let cRect = rowRects[cIdx].offsetBy(dx: 0, dy: cReveal.offsetY)
+            let flashRect = NSRect(
+                x: Self.framePad + 2,
+                y: floor(cRect.minY) + 1,
+                width: innerW - 4,
+                height: Self.rowHeightAction - 2
+            )
+            drawHoverHighlight(in: flashRect, alpha: max(0.35, cReveal.alpha), flash: true)
+        } else if let hoverY = visualHoverY, visualHoverAlpha > 0.02 {
             let hoverRowAlpha: CGFloat
             if let hIdx = hoveredIndex {
                 hoverRowAlpha = Self.rowRevealState(index: hIdx, elapsed: openElapsed, reduceMotion: reduceMotionActive).alpha
@@ -858,21 +885,20 @@ final class PixelMenuContentView: NSView {
             }
             let combinedAlpha = visualHoverAlpha * hoverRowAlpha
             if combinedAlpha > 0.02 {
-                let innerW = fixedWidth - Self.framePad * 2
                 let glideRect = NSRect(
                     x: Self.framePad + 2,
                     y: floor(hoverY) + 1,
                     width: innerW - 4,
                     height: Self.rowHeightAction - 2
                 )
-                let isFlash = (clickedIndex != nil && clickedIndex == hoveredIndex)
-                drawHoverHighlight(in: glideRect, alpha: combinedAlpha, flash: isFlash)
+                drawHoverHighlight(in: glideRect, alpha: combinedAlpha, flash: false)
             }
         }
 
         let cursorBobX: CGFloat = CGFloat(lastCursorBob)
-        let emeraldPrimary = NSColor(calibratedRed: 0.30, green: 0.84, blue: 0.52, alpha: 1.0)
-        let emeraldHi      = NSColor(calibratedRed: 0.60, green: 0.96, blue: 0.74, alpha: 1.0)
+        let emeraldPrimary = NSColor(calibratedRed: 0.36, green: 0.92, blue: 0.58, alpha: 1.0)
+        let emeraldHi      = NSColor(calibratedRed: 0.62, green: 0.98, blue: 0.76, alpha: 1.0)
+        let emeraldDeepBg  = NSColor(calibratedRed: 0.06, green: 0.22, blue: 0.14, alpha: 1.0)
         let heartPrimary   = NSColor(calibratedRed: 1.00, green: 0.37, blue: 0.50, alpha: 1.0)
         let heartHi        = NSColor(calibratedRed: 1.00, green: 0.68, blue: 0.76, alpha: 1.0)
 
@@ -970,12 +996,12 @@ final class PixelMenuContentView: NSView {
                         iconAccent  = NSColor(calibratedWhite: 0.14, alpha: 1.0)
                     } else if isFlash {
                         iconPrimary = DarkPixelTheme.keyPrimaryInk
-                        iconAccent  = DarkPixelTheme.keyPrimaryInk
+                        iconAccent  = DarkPixelTheme.keyPrimaryFill
                     } else if checked {
-                        iconPrimary = emeraldPrimary
-                        iconAccent  = emeraldHi
+                        iconPrimary = isHovered ? emeraldHi : emeraldPrimary
+                        iconAccent  = emeraldDeepBg
                     } else {
-                        iconPrimary = NSColor(calibratedWhite: 0.30, alpha: 1.0)
+                        iconPrimary = NSColor(calibratedWhite: 0.32, alpha: 1.0)
                         iconAccent  = NSColor(calibratedWhite: 0.10, alpha: 1.0)
                     }
                 } else {
@@ -985,7 +1011,7 @@ final class PixelMenuContentView: NSView {
                         iconAccent  = NSColor(calibratedWhite: 0.22, alpha: 1.0)
                     } else if isFlash {
                         iconPrimary = DarkPixelTheme.keyPrimaryInk
-                        iconAccent  = DarkPixelTheme.keyPrimaryInk
+                        iconAccent  = DarkPixelTheme.keyPrimaryFill
                     } else if isHovered {
                         iconPrimary = .white
                         iconAccent  = NSColor(calibratedWhite: 0.88, alpha: 1.0)
@@ -995,8 +1021,9 @@ final class PixelMenuContentView: NSView {
                     }
                 }
 
-                displayIcon.draw(
-                    at: CGPoint(x: rect.minX + 15, y: floor(rect.midY - 3.5)),
+                // Center all 7×7..11×11 icons cleanly inside a dedicated 11×11 icon column (x = 13..24)
+                displayIcon.drawCentered(
+                    in: NSRect(x: rect.minX + 13, y: floor(rect.midY - 5.5), width: 11, height: 11),
                     pixelSize: 1.0,
                     primary: iconPrimary,
                     accent: iconAccent
@@ -1013,10 +1040,10 @@ final class PixelMenuContentView: NSView {
                     textColor = NSColor(calibratedWhite: 0.91, alpha: 1.0)
                 }
 
-                let textW = rect.width - (hasSubmenu ? 48 : 34)
+                let textW = rect.width - (hasSubmenu ? 50 : 36)
                 drawPixelText(
                     title,
-                    in: NSRect(x: rect.minX + 27, y: floor(rect.midY - 7), width: textW, height: 15),
+                    in: NSRect(x: rect.minX + 29, y: floor(rect.midY - 7), width: textW, height: 15),
                     color: textColor
                 )
 
