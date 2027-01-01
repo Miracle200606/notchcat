@@ -227,6 +227,92 @@ struct UIMotionTestRunner {
             expect(row.currentText == "完成 编辑代码" && !row.isAnimating, "Reduce motion must skip transition")
         }
 
+        runTest("Task3.MenuRowWaterfallAndShimmerTimeline") {
+            let r0 = PixelMenuContentView.rowRevealState(index: 0, elapsed: 0.02, reduceMotion: false)
+            let r10 = PixelMenuContentView.rowRevealState(index: 10, elapsed: 0.02, reduceMotion: false)
+            expect(r0.alpha > r10.alpha, "Row 0 must reveal ahead of row 10 at t=0.02s (\(r0.alpha) vs \(r10.alpha))")
+            expect(r0.offsetY < r10.offsetY, "Row 0 must have settled further down than row 10 (\(r0.offsetY) vs \(r10.offsetY))")
+
+            for i in 0..<20 {
+                let mid = PixelMenuContentView.rowRevealState(index: i, elapsed: 0.08, reduceMotion: false)
+                let rem = (mid.offsetY * 2.0).truncatingRemainder(dividingBy: 1.0)
+                expect(abs(rem) < 0.0001 && mid.offsetY >= 0.0 && mid.offsetY <= 4.0, "offsetY must be 0.5pt-quantized in 0...4, got \(mid.offsetY)")
+                let settled = PixelMenuContentView.rowRevealState(index: i, elapsed: 0.28, reduceMotion: false)
+                expect(abs(settled.alpha - 1.0) < 0.001 && settled.offsetY == 0.0, "All rows must settle by 0.28s")
+            }
+
+            let rm = PixelMenuContentView.rowRevealState(index: 12, elapsed: 0.0, reduceMotion: true)
+            expect(rm.alpha == 1.0 && rm.offsetY == 0.0, "Reduce motion must immediately reveal rows at full opacity and 0 offset")
+
+            let entries: [PixelMenuEntry] = [
+                .header(text: "NotchCat v1.3.5"),
+                .divider,
+                .action(id: "open", title: "打开 Antigravity", icon: .antigravity),
+                .action(id: "q5", title: "5 小时额度 · 79%", icon: .star, checked: true),
+                .volumeBar(percent: 70, isMuted: false, onToggleMute: {}, onChange: { _ in }),
+            ]
+            let mainContent = PixelMenuContentView(entries: entries, width: 236, isSubmenu: false)
+            expect(mainContent.shimmerProgress == 0.0, "Main menu shimmer starts at 0.0")
+            mainContent.advanceTimelineForTesting(dt: 0.21)
+            expect((mainContent.shimmerProgress ?? -1) > 0.45 && (mainContent.shimmerProgress ?? 2) < 0.55, "Main menu shimmer ~0.5 at 0.21s")
+            mainContent.advanceTimelineForTesting(dt: 0.25)
+            expect(mainContent.shimmerProgress == nil, "Main menu shimmer finishes after 0.42s")
+
+            let subContent = PixelMenuContentView(
+                entries: [.breedOption(breed: .tuxedo, selected: true, handler: {})],
+                width: 156,
+                isSubmenu: true
+            )
+            subContent.advanceTimelineForTesting(dt: 0.34)
+            expect(subContent.shimmerProgress == nil, "Submenu shimmer finishes after 0.32s")
+        }
+
+        runTest("Task3.OpenMenuUpdateEntriesDoesNotReplayEntranceCascade") {
+            let entries1: [PixelMenuEntry] = [
+                .header(text: "NotchCat v1.3.5"),
+                .action(id: "q5", title: "5 小时额度 · 79%", icon: .star, checked: true),
+                .action(id: "q7", title: "7 天额度 · 91%", icon: .star, checked: false),
+                .volumeBar(percent: 70, isMuted: false, onToggleMute: {}, onChange: { _ in }),
+            ]
+            let view = PixelMenuContentView(entries: entries1, width: 236, isSubmenu: false)
+            view.advanceTimelineForTesting(dt: 0.50)
+            expect(view.shimmerProgress == nil, "Shimmer completed before live update")
+
+            // Review Focus #4: live update while menu is open must NOT replay shimmer or cascade
+            let entries2: [PixelMenuEntry] = [
+                .header(text: "NotchCat v1.3.5"),
+                .action(id: "q5", title: "5 小时额度 · 79%", icon: .star, checked: false),
+                .action(id: "q7", title: "7 天额度 · 91%", icon: .star, checked: true),
+                .volumeBar(percent: 80, isMuted: false, onToggleMute: {}, onChange: { _ in }),
+            ]
+            view.updateEntries(entries2)
+            expect(view.shimmerProgress == nil, "updateEntries must not restart border shimmer")
+        }
+
+        runTest("Task3.MenuImmediateHitTestingDuringCascadeAndHeaderSplit") {
+            // Review Focus #5: header splitting + frame-0 click hit-testing
+            let s1 = PixelMenuContentView.splitHeaderText("NotchCat v1.3.5")
+            expect(s1.title == "NotchCat" && s1.version == "v1.3.5", "Expected ('NotchCat', 'v1.3.5'), got \(s1)")
+            let s2 = PixelMenuContentView.splitHeaderText("NotchCat")
+            expect(s2.title == "NotchCat" && s2.version == nil, "Expected ('NotchCat', nil), got \(s2)")
+
+            let entries: [PixelMenuEntry] = [
+                .header(text: "NotchCat v1.3.5"),
+                .divider,
+                .action(id: "a1", title: "打开 Antigravity", icon: .antigravity),
+                .action(id: "a2", title: "重置为空闲", icon: .reset),
+            ]
+            let view = PixelMenuContentView(entries: entries, width: 236, isSubmenu: false)
+            // At t = 0.01s (cascade still shifting visual rows by +4pt), hit-testing must match final row indices!
+            view.advanceTimelineForTesting(dt: 0.01)
+            let h = view.preferredSize.height
+            // Top pad = 8, header = 24, divider = 9 -> action a1 spans [h - 8 - 24 - 9 - 24, h - 8 - 24 - 9]
+            let a1MidY = h - 8 - 24 - 9 - 12
+            let a2MidY = a1MidY - 24
+            expect(view.rowIndexAtPointForTesting(NSPoint(x: 80, y: a1MidY)) == 2, "Frame-0 hit test must resolve action row 2")
+            expect(view.rowIndexAtPointForTesting(NSPoint(x: 80, y: a2MidY)) == 3, "Frame-0 hit test must resolve action row 3")
+        }
+
         print("Total assertions: \(totalTests), Failed: \(failedTests)")
         exit(failedTests == 0 ? 0 : 1)
     }

@@ -29,9 +29,9 @@ enum PixelMenuEntry {
     )
 }
 
-/// Non-activating popup `NSPanel` rendering a Stardew Valley warm-wood & parchment
-/// pixel dialog menu with strictly pixelated typography (`Fusion Pixel 12px`),
-/// stepped borders, golden corner rivets, pixel icons, hover cursor, and a floating side submenu.
+/// Non-activating popup `NSPanel` rendering a sleek Dark-Pixel OLED menu (`#131313` stepped carbon box,
+/// dual-comet `1pt` border shimmer sweep, anchor spring pop, top-to-bottom waterfall row cascade,
+/// gliding keycap hover highlight, and linked side submenu).
 final class PixelContextMenu: NSObject {
     var onWillOpen: (() -> Void)?
     var onDidClose: (() -> Void)?
@@ -78,7 +78,7 @@ final class PixelContextMenu: NSObject {
         openGeneration &+= 1
         onWillOpen?()
 
-        let width: CGFloat = 232
+        let width: CGFloat = 236
         let content = PixelMenuContentView(
             entries: entries,
             width: width,
@@ -195,7 +195,7 @@ final class PixelContextMenu: NSObject {
         let entries = provider()
         let content = PixelMenuContentView(
             entries: entries,
-            width: 152,
+            width: 156,
             isSubmenu: true
         )
         content.onDismiss = { [weak self] in self?.dismiss(animated: true) }
@@ -280,9 +280,9 @@ final class PixelContextMenu: NSObject {
         content.frame = NSRect(x: Self.panelPad, y: Self.panelPad, width: content.frame.width, height: content.frame.height)
         if let layer = content.layer {
             layer.shadowColor = NSColor.black.cgColor
-            layer.shadowOpacity = 0.40
-            layer.shadowRadius = 8
-            layer.shadowOffset = CGSize(width: 0, height: -4)
+            layer.shadowOpacity = 0.62
+            layer.shadowRadius = 12
+            layer.shadowOffset = CGSize(width: 0, height: -5)
             layer.shadowPath = CGPath(rect: CGRect(origin: .zero, size: content.frame.size), transform: nil)
             layer.masksToBounds = false
         }
@@ -320,19 +320,19 @@ final class PixelContextMenu: NSObject {
 
         let startTransform = makePivotTransform(
             pivot: pivot,
-            scaleX: isSubmenu ? 0.84 : 0.46,
-            scaleY: isSubmenu ? 0.90 : 0.36,
+            scaleX: isSubmenu ? 0.86 : 0.80,
+            scaleY: isSubmenu ? 0.92 : 0.74,
             tx: offsetX,
-            ty: offsetY
+            ty: isSubmenu ? offsetY : (offsetY + 4.0)
         )
 
         let spring = CASpringAnimation(keyPath: "transform")
         spring.fromValue = NSValue(caTransform3D: startTransform)
         spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
-        spring.mass = isSubmenu ? 0.58 : 0.60
-        spring.stiffness = isSubmenu ? 600 : 580
-        spring.damping = isSubmenu ? 26 : 25
-        spring.initialVelocity = isSubmenu ? 1.8 : 2.8
+        spring.mass = 0.56
+        spring.stiffness = 620
+        spring.damping = 24
+        spring.initialVelocity = isSubmenu ? 2.0 : 2.6
         spring.duration = spring.settlingDuration
 
         let fade = CABasicAnimation(keyPath: "opacity")
@@ -363,10 +363,10 @@ final class PixelContextMenu: NSObject {
         let currentTransform = layer.presentation()?.transform ?? layer.transform
         let endTransform = makePivotTransform(
             pivot: pivot,
-            scaleX: isSubmenu ? 0.84 : 0.42,
-            scaleY: isSubmenu ? 0.90 : 0.36,
+            scaleX: isSubmenu ? 0.86 : 0.84,
+            scaleY: isSubmenu ? 0.92 : 0.80,
             tx: offsetX,
-            ty: offsetY
+            ty: isSubmenu ? offsetY : (offsetY + 2.0)
         )
 
         var cleanedUp = false
@@ -507,8 +507,9 @@ final class PixelContextMenu: NSObject {
     }
 }
 
-/// Inner view rendering the Stardew wood/parchment pixel dialog box, items, dividers, and pixel volume bar.
-private final class PixelMenuContentView: NSView {
+/// Inner view rendering the Dark-Pixel stepped carbon menu box, dual-comet border shimmer,
+/// top-to-bottom staggered waterfall row reveal, gliding dark keycap highlight, and silver pixel volume bar.
+final class PixelMenuContentView: NSView {
     var onDismiss: (() -> Void)?
     var onHoverSubmenuTrigger: ((NSRect) -> Void)?
     var onHoverNonSubmenu: (() -> Void)?
@@ -524,10 +525,12 @@ private final class PixelMenuContentView: NSView {
     private var localVolumePercent: Int = 70
     private var localVolumeMuted: Bool = false
 
-    // Smooth menu micro-motion (runs ONLY while menu is open -> zero idle cost when closed)
+    // Smooth 60Hz menu timeline & micro-motion (runs ONLY while menu is open -> zero idle cost when closed)
     private var microTimer: Timer?
     private var lastMicroTime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var animPhase: Double = 0
+    private var openElapsed: TimeInterval = 0
+    private var reduceMotionActive = false
     private var visualHoverY: CGFloat?
     private var visualHoverAlpha: CGFloat = 0
     private var lastCursorBob: Int = 0
@@ -538,9 +541,46 @@ private final class PixelMenuContentView: NSView {
     private static let rowHeightSection: CGFloat = 17
     private static let rowHeightDivider: CGFloat = 9
     private static let rowHeightVolume: CGFloat = 26
+    private static let cascadeCompleteTime: TimeInterval = 0.27
+
+    private var shimmerDuration: TimeInterval {
+        isSubmenu ? 0.32 : 0.42
+    }
+
+    var shimmerProgress: CGFloat? {
+        guard !reduceMotionActive, openElapsed < shimmerDuration else { return nil }
+        return CGFloat(max(0.0, min(1.0, openElapsed / shimmerDuration)))
+    }
+
+    static func splitHeaderText(_ raw: String) -> (title: String, version: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = trimmed.range(of: " v", options: .backwards) {
+            let verBody = trimmed[range.upperBound...]
+            if let first = verBody.first, first.isNumber || first == "?" {
+                let title = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+                if !title.isEmpty {
+                    return (title, "v" + String(verBody))
+                }
+            }
+        }
+        return (trimmed, nil)
+    }
+
+    static func rowRevealState(index: Int, elapsed: TimeInterval, reduceMotion: Bool) -> (alpha: CGFloat, offsetY: CGFloat) {
+        if reduceMotion {
+            return (1.0, 0.0)
+        }
+        let delay = min(0.13, Double(max(0, index)) * 0.010)
+        let duration = 0.13
+        let rawT = max(0.0, min(1.0, (elapsed - delay) / duration))
+        let eased = CGFloat(1.0 - pow(1.0 - rawT, 3.0))
+        let rawOffset = (1.0 - eased) * 4.0
+        let offsetY = (rawOffset * 2.0).rounded() / 2.0
+        return (alpha: eased, offsetY: offsetY)
+    }
 
     var preferredSize: NSSize {
-        var totalH = Self.framePad * 2 + 4 // extra breathing room for top/bottom rivets
+        var totalH = Self.framePad * 2 + 4
         for e in entries {
             totalH += rowHeight(for: e)
         }
@@ -570,6 +610,10 @@ private final class PixelMenuContentView: NSView {
 
     func startMicroMotion() {
         guard microTimer == nil else { return }
+        reduceMotionActive = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if reduceMotionActive {
+            openElapsed = 10.0
+        }
         lastMicroTime = ProcessInfo.processInfo.systemUptime
         let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             self?.stepMicroMotion()
@@ -584,15 +628,32 @@ private final class PixelMenuContentView: NSView {
         microTimer = nil
     }
 
+    func advanceTimelineForTesting(dt: TimeInterval) {
+        advanceTimeline(dt: dt)
+    }
+
+    func rowIndexAtPointForTesting(_ pt: NSPoint) -> Int? {
+        rowRects.firstIndex(where: { $0.contains(pt) })
+    }
+
     private func stepMicroMotion() {
         let now = ProcessInfo.processInfo.systemUptime
         let dt = min(max(now - lastMicroTime, 0.001), 0.05)
         lastMicroTime = now
-        animPhase += dt
+        advanceTimeline(dt: dt)
+    }
 
+    private func advanceTimeline(dt: TimeInterval) {
+        animPhase += dt
         var dirty = false
 
-        // Smooth gliding parchment hover band across rows
+        let summonEnd = max(shimmerDuration, Self.cascadeCompleteTime) + 0.04
+        if !reduceMotionActive && openElapsed < summonEnd {
+            openElapsed += dt
+            dirty = true
+        }
+
+        // Smooth gliding dark-keycap hover band across rows
         let targetAlpha: CGFloat = hoveredIndex != nil ? 1.0 : 0.0
         let alphaK = CGFloat(1.0 - exp(-22.0 * dt))
         let newAlpha = visualHoverAlpha + (targetAlpha - visualHoverAlpha) * alphaK
@@ -615,7 +676,6 @@ private final class PixelMenuContentView: NSView {
                 dirty = true
             }
 
-            // Crisp 1pt integer horizontal RPG cursor bob
             let bob = sin(animPhase * 7.5) > 0.0 ? 1 : 0
             if bob != lastCursorBob {
                 lastCursorBob = bob
@@ -776,125 +836,205 @@ private final class PixelMenuContentView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        StardewTheme.drawDialogBox(in: bounds, compact: false, showRivets: true)
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        // Subtle Stardew corner leaf accents on the main menu header
-        if !isSubmenu {
-            StardewTheme.PixelIcon.star.draw(
-                at: CGPoint(x: bounds.maxX - 18, y: bounds.maxY - 17),
-                pixelSize: 1.0,
-                primary: StardewTheme.woodLight,
-                accent: StardewTheme.rivetMid
-            )
-        }
+        DarkPixelTheme.drawMenuPanel(
+            in: bounds,
+            pixelRadius: isSubmenu ? 5 : 6,
+            shimmerProgress: shimmerProgress,
+            showRivets: !isSubmenu,
+            splitFromLeftEdge: isSubmenu
+        )
 
         PixelFont.registerIfNeeded()
 
-        // Smooth gliding hover highlight band behind all menu rows (zero-AA pixel borders)
+        // Smooth gliding dark-keycap hover highlight band behind all menu rows
         if let hoverY = visualHoverY, visualHoverAlpha > 0.02 {
-            let innerW = fixedWidth - Self.framePad * 2
-            let glideRect = NSRect(
-                x: Self.framePad + 2,
-                y: floor(hoverY) + 1,
-                width: innerW - 4,
-                height: Self.rowHeightAction - 2
-            )
-            let isFlash = (clickedIndex != nil && clickedIndex == hoveredIndex)
-            drawHoverHighlight(in: glideRect, alpha: visualHoverAlpha, flash: isFlash)
+            let hoverRowAlpha: CGFloat
+            if let hIdx = hoveredIndex {
+                hoverRowAlpha = Self.rowRevealState(index: hIdx, elapsed: openElapsed, reduceMotion: reduceMotionActive).alpha
+            } else {
+                hoverRowAlpha = 1.0
+            }
+            let combinedAlpha = visualHoverAlpha * hoverRowAlpha
+            if combinedAlpha > 0.02 {
+                let innerW = fixedWidth - Self.framePad * 2
+                let glideRect = NSRect(
+                    x: Self.framePad + 2,
+                    y: floor(hoverY) + 1,
+                    width: innerW - 4,
+                    height: Self.rowHeightAction - 2
+                )
+                let isFlash = (clickedIndex != nil && clickedIndex == hoveredIndex)
+                drawHoverHighlight(in: glideRect, alpha: combinedAlpha, flash: isFlash)
+            }
         }
 
         let cursorBobX: CGFloat = CGFloat(lastCursorBob)
+        let emeraldPrimary = NSColor(calibratedRed: 0.30, green: 0.84, blue: 0.52, alpha: 1.0)
+        let emeraldHi      = NSColor(calibratedRed: 0.60, green: 0.96, blue: 0.74, alpha: 1.0)
+        let heartPrimary   = NSColor(calibratedRed: 1.00, green: 0.37, blue: 0.50, alpha: 1.0)
+        let heartHi        = NSColor(calibratedRed: 1.00, green: 0.68, blue: 0.76, alpha: 1.0)
 
         for (idx, entry) in entries.enumerated() {
-            let rect = rowRects[idx]
+            let reveal = Self.rowRevealState(index: idx, elapsed: openElapsed, reduceMotion: reduceMotionActive)
+            guard reveal.alpha > 0.01 else { continue }
+
+            let rect = rowRects[idx].offsetBy(dx: 0, dy: reveal.offsetY)
             let isHovered = (hoveredIndex == idx)
+            let isFlash = (clickedIndex != nil && clickedIndex == idx)
+
+            ctx.saveGState()
+            ctx.setAlpha(reveal.alpha)
 
             switch entry {
             case .header(let text, let leftIcon, let rightIcon):
-                var textX = rect.minX + 8
+                let (titlePart, versionPart) = Self.splitHeaderText(text)
+                var textX = rect.minX + 10
                 if let leftIcon {
                     leftIcon.draw(
-                        at: CGPoint(x: rect.minX + 8, y: floor(rect.midY - 3.5)),
+                        at: CGPoint(x: textX, y: floor(rect.midY - 3.5)),
                         pixelSize: 1.0,
-                        primary: StardewTheme.heartRed,
-                        accent: StardewTheme.heartHi
+                        primary: .white,
+                        accent: NSColor(calibratedWhite: 0.72, alpha: 1.0)
                     )
-                    textX += 11
+                    textX += 12
                 }
-                let maxTextW = rect.maxX - textX - (rightIcon != nil ? 18 : 8)
-                drawPixelText(
-                    text,
-                    in: NSRect(x: textX, y: floor(rect.midY - 7), width: maxTextW, height: 15),
-                    color: StardewTheme.ink
-                )
+
+                var rightReserved: CGFloat = 10
                 if let rightIcon {
                     rightIcon.draw(
                         at: CGPoint(x: rect.maxX - 16, y: floor(rect.midY - 3.5)),
                         pixelSize: 1.0,
-                        primary: StardewTheme.greenLeaf,
-                        accent: StardewTheme.greenLeafHi
+                        primary: emeraldPrimary,
+                        accent: emeraldHi
                     )
+                    rightReserved = 20
+                } else if let ver = versionPart {
+                    let verFont = PixelFont.ofSize(11)
+                    let verAttr = NSAttributedString(string: ver, attributes: [
+                        .font: verFont,
+                        .foregroundColor: NSColor(calibratedWhite: 0.48, alpha: 1.0)
+                    ])
+                    let verSz = verAttr.size()
+                    verAttr.draw(at: NSPoint(x: floor(rect.maxX - 10 - verSz.width), y: floor(rect.midY - verSz.height / 2.0) - 0.5))
+                    rightReserved = ceil(verSz.width) + 16
                 }
 
+                let maxTextW = max(20, rect.maxX - textX - rightReserved)
+                drawPixelText(
+                    titlePart,
+                    in: NSRect(x: textX, y: floor(rect.midY - 7), width: maxTextW, height: 15),
+                    color: NSColor(calibratedWhite: 0.96, alpha: 1.0)
+                )
+
             case .section(let title, let icon):
-                var tx = rect.minX + 8
+                var tx = rect.minX + 9
                 if let icon {
                     icon.draw(
                         at: CGPoint(x: tx, y: floor(rect.midY - 3.5)),
                         pixelSize: 1.0,
-                        primary: StardewTheme.woodMid,
-                        accent: StardewTheme.rivetMid
+                        primary: NSColor(calibratedWhite: 0.54, alpha: 1.0),
+                        accent: NSColor(calibratedWhite: 0.36, alpha: 1.0)
                     )
                     tx += 11
                 }
                 drawPixelText(
                     title,
                     in: NSRect(x: tx, y: floor(rect.midY - 7), width: rect.maxX - tx - 8, height: 14),
-                    color: StardewTheme.textMuted
+                    color: NSColor(calibratedWhite: 0.46, alpha: 1.0)
                 )
 
             case .divider:
-                StardewTheme.drawPixelDivider(
+                DarkPixelTheme.drawMenuDivider(
                     in: NSRect(x: rect.minX + 6, y: rect.minY, width: rect.width - 12, height: rect.height),
                     withOrnament: !isSubmenu
                 )
 
-            case .action(_, let title, let icon, let iconAccent, let enabled, let checked, let hasSubmenu, _):
-                // Hover cursor arrow (classic Stardew RPG selector with gentle 1pt pixel bob!)
+            case .action(_, let title, let icon, _, let enabled, let checked, let hasSubmenu, _):
                 if isHovered && enabled {
                     StardewTheme.PixelIcon.arrowRight.draw(
                         at: CGPoint(x: rect.minX + 6 + cursorBobX, y: floor(rect.midY - 3.5)),
                         pixelSize: 1.0,
-                        primary: StardewTheme.ink
+                        primary: isFlash ? DarkPixelTheme.keyPrimaryInk : .white
                     )
                 }
 
-                let iconColor = enabled ? StardewTheme.ink : StardewTheme.textDisabled
                 let displayIcon: StardewTheme.PixelIcon
+                let iconPrimary: NSColor
+                let iconAccent: NSColor
                 if let checked {
                     displayIcon = checked ? .checkOn : .checkOff
+                    if !enabled {
+                        iconPrimary = NSColor(calibratedWhite: 0.30, alpha: 1.0)
+                        iconAccent  = NSColor(calibratedWhite: 0.14, alpha: 1.0)
+                    } else if isFlash {
+                        iconPrimary = DarkPixelTheme.keyPrimaryInk
+                        iconAccent  = DarkPixelTheme.keyPrimaryInk
+                    } else if checked {
+                        iconPrimary = emeraldPrimary
+                        iconAccent  = emeraldHi
+                    } else {
+                        iconPrimary = NSColor(calibratedWhite: 0.30, alpha: 1.0)
+                        iconAccent  = NSColor(calibratedWhite: 0.10, alpha: 1.0)
+                    }
                 } else {
                     displayIcon = icon
+                    if !enabled {
+                        iconPrimary = NSColor(calibratedWhite: 0.32, alpha: 1.0)
+                        iconAccent  = NSColor(calibratedWhite: 0.22, alpha: 1.0)
+                    } else if isFlash {
+                        iconPrimary = DarkPixelTheme.keyPrimaryInk
+                        iconAccent  = DarkPixelTheme.keyPrimaryInk
+                    } else if isHovered {
+                        iconPrimary = .white
+                        iconAccent  = NSColor(calibratedWhite: 0.88, alpha: 1.0)
+                    } else {
+                        iconPrimary = NSColor(calibratedWhite: 0.82, alpha: 1.0)
+                        iconAccent  = NSColor(calibratedWhite: 0.54, alpha: 1.0)
+                    }
                 }
+
                 displayIcon.draw(
                     at: CGPoint(x: rect.minX + 15, y: floor(rect.midY - 3.5)),
                     pixelSize: 1.0,
-                    primary: iconColor,
-                    accent: checked == true ? StardewTheme.greenLeafHi : (enabled ? iconAccent : StardewTheme.parchmentDim)
+                    primary: iconPrimary,
+                    accent: iconAccent
                 )
+
+                let textColor: NSColor
+                if !enabled {
+                    textColor = NSColor(calibratedWhite: 0.34, alpha: 1.0)
+                } else if isFlash {
+                    textColor = DarkPixelTheme.keyPrimaryInk
+                } else if isHovered {
+                    textColor = .white
+                } else {
+                    textColor = NSColor(calibratedWhite: 0.91, alpha: 1.0)
+                }
 
                 let textW = rect.width - (hasSubmenu ? 48 : 34)
                 drawPixelText(
                     title,
                     in: NSRect(x: rect.minX + 27, y: floor(rect.midY - 7), width: textW, height: 15),
-                    color: enabled ? StardewTheme.textPrimary : StardewTheme.textDisabled
+                    color: textColor
                 )
 
                 if hasSubmenu {
+                    let subArrowCol: NSColor
+                    if !enabled {
+                        subArrowCol = NSColor(calibratedWhite: 0.28, alpha: 1.0)
+                    } else if isFlash {
+                        subArrowCol = DarkPixelTheme.keyPrimaryInk
+                    } else if isHovered {
+                        subArrowCol = .white
+                    } else {
+                        subArrowCol = NSColor(calibratedWhite: 0.50, alpha: 1.0)
+                    }
                     StardewTheme.PixelIcon.arrowRight.draw(
                         at: CGPoint(x: rect.maxX - 13, y: floor(rect.midY - 3.5)),
                         pixelSize: 1.0,
-                        primary: enabled ? StardewTheme.woodDark : StardewTheme.textDisabled
+                        primary: subArrowCol
                     )
                 }
 
@@ -903,31 +1043,35 @@ private final class PixelMenuContentView: NSView {
                     StardewTheme.PixelIcon.arrowRight.draw(
                         at: CGPoint(x: rect.minX + 5 + cursorBobX, y: floor(rect.midY - 3.5)),
                         pixelSize: 1.0,
-                        primary: StardewTheme.ink
+                        primary: isFlash ? DarkPixelTheme.keyPrimaryInk : .white
                     )
                 }
-                // Crisp pixel fur swatch square with espresso outline
-                if let ctx = NSGraphicsContext.current?.cgContext {
-                    ctx.saveGState()
-                    ctx.setShouldAntialias(false)
-                    let swRect = CGRect(x: rect.minX + 14, y: floor(rect.midY - 4), width: 8, height: 8)
-                    ctx.setFillColor(StardewTheme.ink.cgColor)
-                    ctx.fill(swRect)
-                    ctx.setFillColor(breed.swatchNSColor.cgColor)
-                    ctx.fill(swRect.insetBy(dx: 1, dy: 1))
-                    ctx.restoreGState()
-                }
+                ctx.saveGState()
+                ctx.setShouldAntialias(false)
+                let swRect = CGRect(x: rect.minX + 14, y: floor(rect.midY - 4), width: 8, height: 8)
+                let swatchBorder = isFlash
+                    ? DarkPixelTheme.keyPrimaryInk
+                    : (isHovered ? .white : NSColor(calibratedWhite: 0.30, alpha: 1.0))
+                ctx.setFillColor(swatchBorder.cgColor)
+                ctx.fill(swRect)
+                ctx.setFillColor(breed.swatchNSColor.cgColor)
+                ctx.fill(swRect.insetBy(dx: 1, dy: 1))
+                ctx.restoreGState()
+
+                let nameCol = isFlash
+                    ? DarkPixelTheme.keyPrimaryInk
+                    : (isHovered ? .white : NSColor(calibratedWhite: 0.91, alpha: 1.0))
                 drawPixelText(
                     breed.displayName,
                     in: NSRect(x: rect.minX + 26, y: floor(rect.midY - 7), width: rect.width - 48, height: 15),
-                    color: StardewTheme.textPrimary
+                    color: nameCol
                 )
                 if selected {
                     StardewTheme.PixelIcon.heart.draw(
                         at: CGPoint(x: rect.maxX - 16, y: floor(rect.midY - 3.5)),
                         pixelSize: 1.0,
-                        primary: StardewTheme.heartRed,
-                        accent: StardewTheme.heartHi
+                        primary: heartPrimary,
+                        accent: heartHi
                     )
                 }
 
@@ -937,64 +1081,86 @@ private final class PixelMenuContentView: NSView {
                 spk.draw(
                     at: CGPoint(x: rect.minX + 15, y: floor(rect.midY - 3.5)),
                     pixelSize: 1.0,
-                    primary: pct <= 0 ? StardewTheme.textMuted : StardewTheme.ink
+                    primary: pct <= 0
+                        ? NSColor(calibratedWhite: 0.38, alpha: 1.0)
+                        : NSColor(calibratedWhite: 0.86, alpha: 1.0)
                 )
 
-                // 10 chunky Stardew pixel blocks!
                 let blockCount = 10
                 let barLeft = rect.minX + 34
                 let barRight = rect.maxX - 42
                 let totalW = barRight - barLeft
                 let gap: CGFloat = 2
                 let blockW = floor((totalW - CGFloat(blockCount - 1) * gap) / CGFloat(blockCount))
-                let blockH: CGFloat = 10
+                let blockH: CGFloat = 9
                 let blockY = floor(rect.midY - blockH / 2)
                 let filled = Int((Double(pct) / 10.0).rounded())
 
-                if let ctx = NSGraphicsContext.current?.cgContext {
-                    ctx.saveGState()
-                    ctx.setShouldAntialias(false)
-                    for i in 0..<blockCount {
-                        let bx = barLeft + CGFloat(i) * (blockW + gap)
-                        let r = CGRect(x: bx, y: blockY, width: blockW, height: blockH)
-                        ctx.setFillColor(StardewTheme.ink.cgColor)
+                ctx.saveGState()
+                ctx.setShouldAntialias(false)
+                for i in 0..<blockCount {
+                    let bx = barLeft + CGFloat(i) * (blockW + gap)
+                    let r = CGRect(x: bx, y: blockY, width: blockW, height: blockH)
+                    if i < filled {
+                        let isActiveCap = (draggingVolumeIndex == idx && i == filled - 1)
+                        let rimCol = isActiveCap
+                            ? emeraldHi
+                            : NSColor(calibratedWhite: 0.32, alpha: 1.0)
+                        let bodyCol = isActiveCap
+                            ? NSColor.white
+                            : NSColor(calibratedWhite: 0.88, alpha: 1.0)
+                        ctx.setFillColor(rimCol.cgColor)
                         ctx.fill(r)
-                        if i < filled {
-                            let isActiveCap = (draggingVolumeIndex == idx && i == filled - 1)
-                            ctx.setFillColor((isActiveCap ? StardewTheme.goldHi : StardewTheme.goldFill).cgColor)
-                            ctx.fill(r.insetBy(dx: 1, dy: 1))
-                            ctx.setFillColor((isActiveCap ? StardewTheme.rivetHi : StardewTheme.goldHi).cgColor)
-                            ctx.fill(CGRect(x: bx + 1, y: blockY + blockH - 2, width: blockW - 2, height: 1))
-                        } else {
-                            ctx.setFillColor(StardewTheme.parchmentLo.cgColor)
-                            ctx.fill(r.insetBy(dx: 1, dy: 1))
-                        }
+                        ctx.setFillColor(bodyCol.cgColor)
+                        ctx.fill(r.insetBy(dx: 1, dy: 1))
+                        ctx.setFillColor(NSColor.white.cgColor)
+                        ctx.fill(CGRect(x: bx + 1, y: blockY + blockH - 2, width: max(1, blockW - 2), height: 1))
+                    } else {
+                        ctx.setFillColor(NSColor(calibratedWhite: 0.17, alpha: 1.0).cgColor)
+                        ctx.fill(r)
+                        ctx.setFillColor(NSColor(calibratedWhite: 0.095, alpha: 1.0).cgColor)
+                        ctx.fill(r.insetBy(dx: 1, dy: 1))
                     }
-                    ctx.restoreGState()
                 }
+                ctx.restoreGState()
 
                 drawPixelText(
                     "\(pct)%",
                     in: NSRect(x: rect.maxX - 38, y: floor(rect.midY - 7), width: 32, height: 15),
-                    color: StardewTheme.textMuted,
+                    color: NSColor(calibratedWhite: 0.56, alpha: 1.0),
                     alignment: .right
                 )
             }
+
+            ctx.restoreGState()
         }
     }
 
     private func drawHoverHighlight(in rect: NSRect, alpha: CGFloat = 1.0, flash: Bool = false) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.saveGState()
-        ctx.setShouldAntialias(false)
         ctx.setAlpha(alpha)
-        let fill = flash ? StardewTheme.goldHi : StardewTheme.parchmentHov
-        let border = flash ? StardewTheme.goldLo : StardewTheme.woodLight
-        ctx.setFillColor(fill.cgColor)
-        ctx.fill(rect)
-        ctx.setFillColor(border.cgColor)
-        ctx.fill(CGRect(x: rect.minX, y: rect.maxY - 1, width: rect.width, height: 1))
-        ctx.fill(CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: 1))
+        if flash {
+            DarkPixelTheme.drawSteppedBox(
+                in: rect,
+                pixelRadius: 3,
+                fill: DarkPixelTheme.keyPrimaryFill,
+                border: .white,
+                topHighlight: .white,
+                bottomShade: DarkPixelTheme.keyPrimaryLo,
+                showRivets: false
+            )
+        } else {
+            DarkPixelTheme.drawSteppedBox(
+                in: rect,
+                pixelRadius: 3,
+                fill: DarkPixelTheme.menuHoverFill,
+                border: DarkPixelTheme.menuHoverTopHi,
+                topHighlight: NSColor(calibratedWhite: 0.27, alpha: 1.0),
+                bottomShade: DarkPixelTheme.menuHoverBotLo,
+                showRivets: false
+            )
+        }
         ctx.restoreGState()
     }
 
