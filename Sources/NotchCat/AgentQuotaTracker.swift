@@ -844,41 +844,204 @@ final class AgentQuotaTracker {
 }
 
 /// Frameless, interactive monochrome pixel energy/quota bar sitting cleanly on `#000000`.
-/// Clicking the bar immediately triggers a fresh quota fetch with a crisp scanning shimmer.
+/// Clicking the bar immediately triggers a fresh quota fetch with a crisp 3-block comet shimmer,
+/// while locked left/right text slots guarantee 0px track shift across `"9%"`, `"100%"`, and `"刷新中"`.
 final class PixelQuotaBarView: NSView {
+    struct TrackLayout: Equatable {
+        let barLeft: CGFloat
+        let barRight: CGFloat
+        let blockW: CGFloat
+        let gap: CGFloat
+        let startX: CGFloat
+        let totalBarW: CGFloat
+    }
+
+    private static let rollDuration: TimeInterval = 0.28
+    private static let settleFlashDuration: TimeInterval = 0.20
+
     var onClick: (() -> Void)?
     var isRefreshing: Bool = false {
         didSet {
             if isRefreshing != oldValue {
-                if !isRefreshing { refreshPhase = 0 }
+                if isRefreshing {
+                    PixelFont.registerIfNeeded()
+                    let font = PixelFont.ofSize(11)
+                    let baseW = ceil((_display.valueText as NSString).size(withAttributes: [.font: font]).width)
+                    lockedRefreshRightSlotWidth = Self.effectiveRightSlotWidth(
+                        blockCount: _display.blockCount,
+                        baseValueWidth: baseW,
+                        lockedRefreshRightSlotWidth: nil,
+                        isRefreshing: false
+                    )
+                } else {
+                    refreshPhase = 0
+                    lockedRefreshRightSlotWidth = nil
+                }
                 needsDisplay = true
             }
         }
     }
-    var display: AgentQuotaDisplay = AgentQuotaDisplay(
+
+    private var _display: AgentQuotaDisplay = AgentQuotaDisplay(
         badgeText: "今日",
         valueText: "0轮",
         fillRatio: 0,
         blockCount: 8,
         tone: .muted,
         tooltip: ""
-    ) {
-        didSet {
-            if display != oldValue {
-                toolTip = display.tooltip
-                needsDisplay = true
-            }
-        }
+    )
+    private var hasInitializedDisplay = false
+
+    var display: AgentQuotaDisplay {
+        get { _display }
+        set { applyDisplay(newValue, animated: false) }
     }
 
     private var isHovered = false
     private var isPressed = false
     private var refreshPhase: Double = 0
+    private var lockedRefreshRightSlotWidth: CGFloat?
+
+    // Percentage counting & fill interpolation state
+    private var rollActive = false
+    private var rollElapsed: TimeInterval = 0
+    private var fromFillRatio: Double = 0
+    private var targetFillRatio: Double = 0
+    private var currentFillRatio: Double = 0
+    private var fromPercent: Double?
+    private var targetPercent: Int?
+    private var currentPercent: Int?
+    private var settleFlashLife: Double = 0
+
+    var isAnimating: Bool {
+        isRefreshing || rollActive || settleFlashLife > 0.001
+    }
+
+    var renderedFillRatio: Double {
+        max(0.0, min(1.0, currentFillRatio))
+    }
+
+    var renderedRightText: String {
+        if isRefreshing {
+            return "刷新中"
+        }
+        if rollActive, let pct = currentPercent {
+            return "\(pct)%"
+        }
+        return _display.valueText
+    }
 
     override var isOpaque: Bool { false }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
+    }
+
+    static func parsePercentage(_ text: String) -> Int? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasSuffix("%") else { return nil }
+        let digits = trimmed.dropLast()
+        guard !digits.isEmpty, digits.allSatisfy(\.isNumber), let val = Int(digits) else {
+            return nil
+        }
+        return val
+    }
+
+    static func effectiveRightSlotWidth(
+        blockCount: Int,
+        baseValueWidth: CGFloat,
+        lockedRefreshRightSlotWidth: CGFloat?,
+        isRefreshing: Bool
+    ) -> CGFloat {
+        if blockCount >= 10 {
+            // Fixed 40pt right slot accommodates "9%", "79%", "100%", "--%", and "刷新中" (33pt) with >= 6pt gap.
+            return 40.0
+        }
+        if isRefreshing, let locked = lockedRefreshRightSlotWidth {
+            return max(54.0, locked)
+        }
+        return max(54.0, ceil(baseValueWidth + 6.0))
+    }
+
+    static func computeTrackLayout(
+        totalWidth: CGFloat,
+        blockCount: Int,
+        rightSlotWidth: CGFloat
+    ) -> TrackLayout? {
+        let w = floor(totalWidth)
+        let count = max(4, blockCount)
+        let barLeft: CGFloat = (count >= 10) ? 24.0 : 28.0
+        let barRight: CGFloat = floor(w - rightSlotWidth)
+        let availW = barRight - barLeft
+        guard availW >= 24 else { return nil }
+
+        let gap: CGFloat = 2.0
+        let blockW = max(2.0, floor((availW - CGFloat(count - 1) * gap) / CGFloat(count)))
+        let totalBarW = CGFloat(count) * blockW + CGFloat(count - 1) * gap
+        let startX = barLeft + floor((availW - totalBarW) / 2.0)
+        return TrackLayout(
+            barLeft: barLeft,
+            barRight: barRight,
+            blockW: blockW,
+            gap: gap,
+            startX: startX,
+            totalBarW: totalBarW
+        )
+    }
+
+    func applyDisplay(
+        _ newDisplay: AgentQuotaDisplay,
+        animated: Bool,
+        reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    ) {
+        let oldDisplay = _display
+        if hasInitializedDisplay && newDisplay == oldDisplay {
+            return
+        }
+
+        let oldVisiblePct: Int? = hasInitializedDisplay
+            ? (rollActive ? currentPercent : Self.parsePercentage(oldDisplay.valueText))
+            : nil
+        let newPct = Self.parsePercentage(newDisplay.valueText)
+        let clampedNewRatio = max(0.0, min(1.0, newDisplay.fillRatio))
+
+        let shouldRoll = hasInitializedDisplay
+            && animated
+            && !reduceMotion
+            && oldDisplay.blockCount >= 10
+            && newDisplay.blockCount == oldDisplay.blockCount
+            && oldVisiblePct != nil
+            && newPct != nil
+            && (oldVisiblePct != newPct || abs(currentFillRatio - clampedNewRatio) > 0.005)
+
+        _display = newDisplay
+        hasInitializedDisplay = true
+        toolTip = newDisplay.tooltip
+
+        if !isRefreshing {
+            lockedRefreshRightSlotWidth = nil
+        }
+
+        if shouldRoll, let oldP = oldVisiblePct, let newP = newPct {
+            fromFillRatio = currentFillRatio
+            targetFillRatio = clampedNewRatio
+            fromPercent = Double(oldP)
+            targetPercent = newP
+            currentPercent = oldP
+            rollElapsed = 0
+            rollActive = true
+        } else {
+            rollActive = false
+            rollElapsed = 0
+            fromFillRatio = clampedNewRatio
+            targetFillRatio = clampedNewRatio
+            currentFillRatio = clampedNewRatio
+            fromPercent = newPct.map(Double.init)
+            targetPercent = newPct
+            currentPercent = newPct
+            settleFlashLife = 0
+        }
+        needsDisplay = true
     }
 
     func setHovered(_ hovered: Bool) {
@@ -888,9 +1051,38 @@ final class PixelQuotaBarView: NSView {
     }
 
     func stepRefreshAnim(dt: TimeInterval) {
-        guard isRefreshing else { return }
-        refreshPhase += dt
-        needsDisplay = true
+        stepAnim(dt: dt)
+    }
+
+    func stepAnim(dt: TimeInterval) {
+        var dirty = false
+        if isRefreshing {
+            refreshPhase += dt
+            dirty = true
+        }
+        if rollActive {
+            rollElapsed += dt
+            let t = min(1.0, max(0.0, rollElapsed / Self.rollDuration))
+            let eased = 1.0 - pow(1.0 - t, 3.0)
+            currentFillRatio = fromFillRatio + (targetFillRatio - fromFillRatio) * eased
+            if let fp = fromPercent, let tp = targetPercent {
+                currentPercent = Int((fp + (Double(tp) - fp) * eased).rounded())
+            }
+            if t >= 1.0 {
+                let excess = max(0.0, rollElapsed - Self.rollDuration)
+                rollActive = false
+                currentFillRatio = targetFillRatio
+                currentPercent = targetPercent
+                settleFlashLife = max(0.0, 1.0 - excess / Self.settleFlashDuration)
+            }
+            dirty = true
+        } else if settleFlashLife > 0 {
+            settleFlashLife = max(0.0, settleFlashLife - dt / Self.settleFlashDuration)
+            dirty = true
+        }
+        if dirty {
+            needsDisplay = true
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -918,7 +1110,7 @@ final class PixelQuotaBarView: NSView {
 
         // Restrained, notch-harmonized tones (zero garish neon against pure #000000)
         let (fillCol, hiCol, textTint): (NSColor, NSColor, NSColor)
-        switch display.tone {
+        switch _display.tone {
         case .ok:
             fillCol  = NSColor(calibratedRed: 0.30, green: 0.78, blue: 0.50, alpha: 1.0)
             hiCol    = NSColor(calibratedRed: 0.54, green: 0.90, blue: 0.68, alpha: 1.0)
@@ -928,7 +1120,6 @@ final class PixelQuotaBarView: NSView {
             hiCol    = NSColor(calibratedWhite: 0.94, alpha: 1.0)
             textTint = NSColor(calibratedWhite: 0.80, alpha: 1.0)
         case .accent:
-            // Calm monochrome silver-white blocks for AGY daily count (never clashes with black notch!)
             fillCol  = NSColor(calibratedWhite: 0.72, alpha: 1.0)
             hiCol    = NSColor(calibratedWhite: 0.92, alpha: 1.0)
             textTint = NSColor(calibratedWhite: 0.72, alpha: 1.0)
@@ -948,21 +1139,23 @@ final class PixelQuotaBarView: NSView {
 
         let pressShiftY: CGFloat = isPressed ? -1.0 : 0.0
         let leftColor = isHovered ? NSColor(calibratedWhite: 0.74, alpha: 1.0) : DarkPixelTheme.textMuted
+        let refreshBreath = CGFloat(0.72 + 0.24 * (0.5 + 0.5 * sin(refreshPhase * 6.0)))
         let rightColor = isRefreshing
-            ? NSColor(calibratedWhite: 0.88, alpha: 1.0)
+            ? NSColor(calibratedWhite: refreshBreath, alpha: 1.0)
             : (isHovered ? .white : textTint)
 
-        // Left compact label ("5h" / "7d" / "CTX" / "今日") directly on #000000
         let labelFont = PixelFont.ofSize(11)
-        let leftStr = NSAttributedString(string: display.badgeText, attributes: [
+
+        // Left compact label ("5h" / "7d" / "CTX" / "今日") directly at x = 0
+        let leftStr = NSAttributedString(string: _display.badgeText, attributes: [
             .font: labelFont,
             .foregroundColor: leftColor
         ])
         let leftSize = leftStr.size()
         leftStr.draw(at: NSPoint(x: 0, y: floor((h - leftSize.height) / 2.0) - 0.5 + pressShiftY))
 
-        // Right value label ("92%" / "刷新中" / "1轮 27s") flush right
-        let shownRightText = isRefreshing ? "刷新中" : display.valueText
+        // Right value label ("79%" / "刷新中" / "1轮 27s") flush right inside a locked-width slot
+        let shownRightText = renderedRightText
         let rightStr = NSAttributedString(string: shownRightText, attributes: [
             .font: labelFont,
             .foregroundColor: rightColor
@@ -971,41 +1164,71 @@ final class PixelQuotaBarView: NSView {
         let rightX = floor(w - rightSize.width)
         rightStr.draw(at: NSPoint(x: rightX, y: floor((h - rightSize.height) / 2.0) - 0.5 + pressShiftY))
 
-        // Sleek frameless pixel block track in the center
-        let barLeft = ceil(leftSize.width + 6)
-        let barRight = floor(rightX - 6)
-        let availW = barRight - barLeft
-        guard availW >= 24 else { return }
+        let baseValW = ceil((_display.valueText as NSString).size(withAttributes: [.font: labelFont]).width)
+        let rightSlotW = Self.effectiveRightSlotWidth(
+            blockCount: _display.blockCount,
+            baseValueWidth: baseValW,
+            lockedRefreshRightSlotWidth: lockedRefreshRightSlotWidth,
+            isRefreshing: isRefreshing
+        )
+        guard let track = Self.computeTrackLayout(
+            totalWidth: w,
+            blockCount: _display.blockCount,
+            rightSlotWidth: rightSlotW
+        ) else { return }
 
-        let count = max(4, display.blockCount)
-        let gap: CGFloat = 2
-        let blockW = max(2, floor((availW - CGFloat(count - 1) * gap) / CGFloat(count)))
-        let totalBarW = CGFloat(count) * blockW + CGFloat(count - 1) * gap
-        let startX = barLeft + floor((availW - totalBarW) / 2.0)
+        let count = max(4, _display.blockCount)
         let blockH: CGFloat = 6
         let blockY = floor((h - blockH) / 2.0) + pressShiftY
-        let filled = Int((max(0, min(1, display.fillRatio)) * Double(count)).rounded())
-        let scanIdx = isRefreshing ? (Int(refreshPhase * 11.0) % count) : -1
+        let filled = Int((renderedFillRatio * Double(count)).rounded())
+        let cometCycle = count + 3
+        let cometHead = isRefreshing ? (Int(refreshPhase * 12.0) % cometCycle) : -10
 
         ctx.saveGState()
         ctx.setShouldAntialias(false)
         for i in 0..<count {
-            let bx = startX + CGFloat(i) * (blockW + gap)
-            let rect = CGRect(x: bx, y: blockY, width: blockW, height: blockH)
-            if isRefreshing && (i == scanIdx || i == (scanIdx + count - 1) % count) {
-                let bright = (i == scanIdx)
-                ctx.setFillColor(NSColor(calibratedWhite: bright ? 0.92 : 0.48, alpha: 1.0).cgColor)
-                ctx.fill(rect)
-            } else if i < filled {
-                let baseCol = isHovered ? (fillCol.blended(withFraction: 0.14, of: .white) ?? fillCol) : fillCol
+            let bx = track.startX + CGFloat(i) * (track.blockW + track.gap)
+            let rect = CGRect(x: bx, y: blockY, width: track.blockW, height: blockH)
+
+            // 1. Underlying block silhouette (preserved even during refresh!)
+            if i < filled {
+                var baseCol = isHovered ? (fillCol.blended(withFraction: 0.14, of: .white) ?? fillCol) : fillCol
+                var topHi = hiCol
+                if isRefreshing {
+                    baseCol = fillCol.blended(withFraction: 0.25, of: .black) ?? fillCol
+                    topHi = hiCol.blended(withFraction: 0.30, of: .black) ?? hiCol
+                } else if settleFlashLife > 0.001 && i == filled - 1 {
+                    let f = CGFloat(settleFlashLife)
+                    baseCol = baseCol.blended(withFraction: 0.55 * f, of: .white) ?? baseCol
+                    topHi = topHi.blended(withFraction: 0.80 * f, of: .white) ?? .white
+                }
                 ctx.setFillColor(baseCol.cgColor)
                 ctx.fill(rect)
-                ctx.setFillColor(hiCol.cgColor)
-                ctx.fill(CGRect(x: bx, y: blockY + blockH - 1, width: blockW, height: 1))
+                ctx.setFillColor(topHi.cgColor)
+                ctx.fill(CGRect(x: bx, y: blockY + blockH - 1, width: track.blockW, height: 1))
             } else {
                 let emptyWhite: CGFloat = isHovered ? 0.19 : 0.14
                 ctx.setFillColor(NSColor(calibratedWhite: emptyWhite, alpha: 1.0).cgColor)
                 ctx.fill(rect)
+            }
+
+            // 2. 3-block graded pixel shimmer comet gliding left -> right while refreshing
+            if isRefreshing {
+                let lag = cometHead - i
+                if lag == 0 {
+                    let crest = hiCol.blended(withFraction: 0.65, of: .white) ?? .white
+                    ctx.setFillColor(crest.withAlphaComponent(0.90).cgColor)
+                    ctx.fill(rect)
+                    ctx.setFillColor(NSColor(calibratedWhite: 1.0, alpha: 0.98).cgColor)
+                    ctx.fill(CGRect(x: bx, y: blockY + blockH - 1, width: track.blockW, height: 1))
+                } else if lag == 1 {
+                    let mid = hiCol.blended(withFraction: 0.35, of: .white) ?? hiCol
+                    ctx.setFillColor(mid.withAlphaComponent(0.50).cgColor)
+                    ctx.fill(rect)
+                } else if lag == 2 {
+                    ctx.setFillColor(hiCol.withAlphaComponent(0.22).cgColor)
+                    ctx.fill(rect)
+                }
             }
         }
         ctx.restoreGState()
