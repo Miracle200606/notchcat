@@ -53,8 +53,8 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
     private let cardContent = NSView()
     private let trafficLightBadge = PixelTrafficLightView()
-    private let toolLabel = NSTextField(labelWithString: "待命中 · 随时开工")
-    private let elapsedLabel = NSTextField(labelWithString: "--:--")
+    private let activityRow = PixelActivityRowView()
+    private let elapsedLabel = NSTextField(labelWithString: "")
     private let quotaBar = PixelQuotaBarView()
     private let musicBar = DarkPixelBoxView()
     private let musicArtworkView = AnimatedArtworkView()
@@ -245,16 +245,9 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         cardContent.isHidden = true
 
         trafficLightBadge.wantsLayer = true
+        activityRow.wantsLayer = true
 
         PixelFont.registerIfNeeded()
-
-        toolLabel.font = PixelFont.ofSize(12)
-        toolLabel.textColor = DarkPixelTheme.textSecondary
-        toolLabel.lineBreakMode = .byTruncatingTail
-        toolLabel.maximumNumberOfLines = 1
-        toolLabel.usesSingleLineMode = true
-        toolLabel.cell?.truncatesLastVisibleLine = true
-        toolLabel.wantsLayer = true
 
         elapsedLabel.font = PixelFont.ofSize(11)
         elapsedLabel.textColor = DarkPixelTheme.textMuted
@@ -318,7 +311,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
         cardContent.addSubview(trafficLightBadge)
         cardContent.addSubview(elapsedLabel)
-        cardContent.addSubview(toolLabel)
+        cardContent.addSubview(activityRow)
         cardContent.addSubview(quotaBar)
         cardContent.addSubview(musicBar)
         musicBar.addSubview(musicArtworkView)
@@ -447,7 +440,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         }
 
         var entries: [PixelMenuEntry] = [
-            .header(text: "NotchCat v\(ver)", leftIcon: .heart, rightIcon: .leaf),
+            .header(text: "NotchCat v\(ver)", leftIcon: nil, rightIcon: nil),
             .divider,
             .action(
                 id: "open",
@@ -931,7 +924,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         let barCenterY = Self.panelHeight - barHeight / 2.0
 
         let contentH = currentCardDropBelowBar
-        let expandedHeadX = r1.minX + 16.0 + 44.0
+        let expandedHeadX = r1.minX + 14.0 + 44.0
         let expandedHeadY = r1.minY + contentH - 40.0
 
         let headX = restingHeadX + (expandedHeadX - restingHeadX) * wt
@@ -1026,18 +1019,18 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         cardContent.alphaValue = contentAlpha
         cardContent.isHidden = contentAlpha < 0.02
 
-        // Top section (clean monochrome HUD directly on #000000, zero box-on-box clutter):
-        // Row 1: [● ● ● 状态]              00:42  (animated 3-lamp pixel traffic light)
-        // Row 2: ▸ 当前活动
-        // Row 3: 5h  ■■■■■□□□□□  82%  (frameless pixel quota bar)
+        // Top section (clean monochrome HUD directly on #000000, strict x = 126pt left grid across all 3 rows):
+        // Row 1: ● ● ● 状态                 00:42  (animated 3-lamp pixel traffic light; elapsed hidden on idle)
+        // Row 2: ▸ 当前活动 / 助手待命             (zero-padding custom pixel chevron flush at x = 126pt)
+        // Row 3: 5h   ■■■■■□□□□□   82%             (locked-slot frameless pixel quota bar, 0px shift on refresh)
         let sideMargin: CGFloat = 14
         let rightEdge = cardW - sideMargin
-        let hudX: CGFloat = 120
+        let hudX: CGFloat = 126
         let hudW = rightEdge - hudX
-        setFrameIfNeeded(trafficLightBadge, NSRect(x: hudX, y: floor(contentH - 36), width: 108, height: 22))
-        setFrameIfNeeded(elapsedLabel, NSRect(x: hudX + 112, y: floor(contentH - 32.5), width: hudW - 112, height: 15))
+        setFrameIfNeeded(trafficLightBadge, NSRect(x: hudX - 3, y: floor(contentH - 36), width: 122, height: 22))
+        setFrameIfNeeded(elapsedLabel, NSRect(x: hudX + 118, y: floor(contentH - 32.5), width: hudW - 118, height: 15))
 
-        setFrameIfNeeded(toolLabel, NSRect(x: hudX, y: floor(contentH - 61), width: hudW, height: 18))
+        setFrameIfNeeded(activityRow, NSRect(x: hudX, y: floor(contentH - 60), width: hudW, height: 18))
         setFrameIfNeeded(quotaBar, NSRect(x: hudX, y: floor(contentH - 84), width: hudW, height: 16))
 
         // Middle section: unified dark-pixel Apple Music mini-player bar (46pt with balanced 6pt margins & 34pt artwork)
@@ -1368,8 +1361,11 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
         if isExpanded && dropVal > 0.15 && !cardContent.isHidden {
             trafficLightBadge.step(dt: dt)
-            if quotaBar.isRefreshing {
-                quotaBar.stepRefreshAnim(dt: dt)
+            if activityRow.isAnimating {
+                activityRow.step(dt: dt)
+            }
+            if quotaBar.isAnimating {
+                quotaBar.stepAnim(dt: dt)
             }
         }
 
@@ -1542,7 +1538,8 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
     private func refreshQuotaBar() {
         let src = store.snapshot.activeSource
-        quotaBar.display = quotaTracker.display(for: src)
+        let canAnimate = isExpanded && dropVal > 0.72 && !cardContent.isHidden
+        quotaBar.applyDisplay(quotaTracker.display(for: src), animated: canAnimate)
         quotaBar.isRefreshing = quotaTracker.isRefreshing(for: src)
         if pixelMenu.isOpen {
             pixelMenu.updateEntries(buildPixelMenuEntries())
@@ -1570,54 +1567,56 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         refreshQuotaBar()
     }
 
-    private func updateToolLabel(for snapshot: SessionSnapshot) {
+    static func activityRowCopy(for snapshot: SessionSnapshot) -> (text: String, chevronColor: NSColor, textColor: NSColor) {
         let friendlyTool = snapshot.lastTool.map { Self.friendlyToolName($0) }
-        let prefix: String
-        let value: String
-        let prefixColor: NSColor
-        let valueColor: NSColor
-
         switch snapshot.state {
         case .idle:
-            prefix = "▸ "
-            value = "待命中 · 随时开工"
-            prefixColor = DarkPixelTheme.textMuted
-            valueColor = NSColor(calibratedWhite: 0.68, alpha: 1)
+            let srcLabel = snapshot.activeSource == .codex ? "ChatGPT / Codex" : "Antigravity"
+            return (
+                text: "\(srcLabel) · 待命",
+                chevronColor: NSColor(calibratedWhite: 0.34, alpha: 1.0),
+                textColor: NSColor(calibratedWhite: 0.52, alpha: 1.0)
+            )
         case .thinking:
-            prefix = friendlyTool != nil ? "▸ 上步 " : "▸ 思考 "
-            value = friendlyTool ?? "梳理思路中..."
-            prefixColor = NSColor(calibratedRed: 0.98, green: 0.78, blue: 0.24, alpha: 1)
-            valueColor = NSColor(calibratedRed: 1.00, green: 0.90, blue: 0.56, alpha: 1)
+            let label = friendlyTool.map { "上步 \($0)" } ?? "思考 梳理思路中..."
+            return (
+                text: label,
+                chevronColor: NSColor(calibratedRed: 0.98, green: 0.78, blue: 0.24, alpha: 1.0),
+                textColor: NSColor(calibratedRed: 1.00, green: 0.90, blue: 0.56, alpha: 1.0)
+            )
         case .working:
-            prefix = "▸ 正在 "
-            value = friendlyTool ?? "执行任务中..."
-            prefixColor = NSColor(calibratedRed: 0.25, green: 0.82, blue: 1.0, alpha: 1)
-            valueColor = DarkPixelTheme.textPrimary
+            let label = "正在 " + (friendlyTool ?? "执行任务中...")
+            return (
+                text: label,
+                chevronColor: NSColor(calibratedRed: 0.25, green: 0.82, blue: 1.00, alpha: 1.0),
+                textColor: DarkPixelTheme.textPrimary
+            )
         case .done:
-            prefix = "▸ 完成 "
-            value = friendlyTool ?? "本轮任务已结束"
-            prefixColor = NSColor(calibratedRed: 0.26, green: 0.88, blue: 0.56, alpha: 1)
-            valueColor = NSColor(calibratedRed: 0.68, green: 0.96, blue: 0.80, alpha: 1)
+            let label = "完成 " + (friendlyTool ?? "本轮任务已结束")
+            return (
+                text: label,
+                chevronColor: NSColor(calibratedRed: 0.26, green: 0.88, blue: 0.56, alpha: 1.0),
+                textColor: NSColor(calibratedRed: 0.68, green: 0.96, blue: 0.80, alpha: 1.0)
+            )
         case .error:
-            prefix = "▸ 异常 "
-            value = friendlyTool ?? "执行中断"
-            prefixColor = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.46, alpha: 1)
-            valueColor = NSColor(calibratedRed: 1.0, green: 0.64, blue: 0.66, alpha: 1)
+            let label = "异常 " + (friendlyTool ?? "执行中断")
+            return (
+                text: label,
+                chevronColor: NSColor(calibratedRed: 1.00, green: 0.42, blue: 0.46, alpha: 1.0),
+                textColor: NSColor(calibratedRed: 1.00, green: 0.64, blue: 0.66, alpha: 1.0)
+            )
         }
+    }
 
-        let combined = prefix + value
-        let font = PixelFont.ofSize(12)
-        let attr = NSMutableAttributedString(string: combined, attributes: [.font: font, .foregroundColor: valueColor])
-        attr.addAttribute(.foregroundColor, value: prefixColor, range: NSRange(location: 0, length: (prefix as NSString).length))
-
-        let changed = toolLabel.attributedStringValue.string != combined
-        if changed && isExpanded && !cardContent.isHidden {
-            let fade = CATransition()
-            fade.type = .fade
-            fade.duration = 0.14
-            toolLabel.layer?.add(fade, forKey: "notchcat.tool.fade")
-        }
-        toolLabel.attributedStringValue = attr
+    private func updateToolLabel(for snapshot: SessionSnapshot) {
+        let copy = Self.activityRowCopy(for: snapshot)
+        let canAnimate = isExpanded && dropVal > 0.72 && !cardContent.isHidden
+        activityRow.setContent(
+            text: copy.text,
+            chevronColor: copy.chevronColor,
+            textColor: copy.textColor,
+            animated: canAnimate
+        )
     }
 
     private static func friendlyToolName(_ raw: String) -> String {
@@ -1700,6 +1699,22 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         elapsedTimer = nil
     }
 
+    static func idleElapsedText(for state: CatSessionState, interval: TimeInterval?) -> String {
+        if state == .idle {
+            return ""
+        }
+        guard let interval else {
+            return "--:--"
+        }
+        let total = max(0, Int(interval))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        return h > 0
+            ? String(format: "%d:%02d:%02d", h, m, s)
+            : String(format: "%02d:%02d", m, s)
+    }
+
     private func updateElapsedText() {
         let snap = store.snapshot
         let interval: TimeInterval?
@@ -1711,17 +1726,9 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         case .idle:
             interval = nil
         }
-        guard let interval else {
-            elapsedLabel.stringValue = "--:--"
-            return
-        }
-        let total = Int(interval)
-        let h = total / 3600
-        let m = (total % 3600) / 60
-        let s = total % 60
-        elapsedLabel.stringValue = h > 0
-            ? String(format: "%d:%02d:%02d", h, m, s)
-            : String(format: "%02d:%02d", m, s)
+        let formatted = Self.idleElapsedText(for: snap.state, interval: interval)
+        elapsedLabel.stringValue = formatted
+        elapsedLabel.isHidden = formatted.isEmpty
     }
 
     private func updateControlHoverStates(mouseScreen: NSPoint) {

@@ -313,6 +313,28 @@ struct UIMotionTestRunner {
             expect(view.rowIndexAtPointForTesting(NSPoint(x: 80, y: a2MidY)) == 3, "Frame-0 hit test must resolve action row 3")
         }
 
+        runTest("Task4.IdleElapsedSuppressionAndFormatting") {
+            expect(NotchCatPanelController.idleElapsedText(for: .idle, interval: nil) == "", "Idle state must hide '--:--' completely")
+            expect(NotchCatPanelController.idleElapsedText(for: .idle, interval: 42) == "", "Idle state must hide elapsed timer even if stale interval passed")
+            expect(NotchCatPanelController.idleElapsedText(for: .thinking, interval: nil) == "--:--", "Active thinking without timestamp shows '--:--'")
+            expect(NotchCatPanelController.idleElapsedText(for: .working, interval: 65) == "01:05", "Expected 01:05, got \(NotchCatPanelController.idleElapsedText(for: .working, interval: 65))")
+            expect(NotchCatPanelController.idleElapsedText(for: .done, interval: 3661) == "1:01:01", "Expected 1:01:01")
+        }
+
+        runTest("Task4.ActivityRowCopyEliminatesIdleRedundancy") {
+            let agyIdle = SessionSnapshot(activeSource: .antigravity, state: .idle, lastTool: nil, turnStartedAt: nil, lastTurnDuration: nil)
+            let c1 = NotchCatPanelController.activityRowCopy(for: agyIdle)
+            expect(c1.text == "Antigravity · 待命", "Expected 'Antigravity · 待命', got \(c1.text)")
+
+            let codexIdle = SessionSnapshot(activeSource: .codex, state: .idle, lastTool: nil, turnStartedAt: nil, lastTurnDuration: nil)
+            let c2 = NotchCatPanelController.activityRowCopy(for: codexIdle)
+            expect(c2.text == "ChatGPT / Codex · 待命", "Expected 'ChatGPT / Codex · 待命', got \(c2.text)")
+
+            let working = SessionSnapshot(activeSource: .antigravity, state: .working, lastTool: "default_api:edit_file", turnStartedAt: Date(), lastTurnDuration: nil)
+            let c3 = NotchCatPanelController.activityRowCopy(for: working)
+            expect(c3.text == "正在 编辑代码", "Expected '正在 编辑代码', got \(c3.text)")
+        }
+
         print("Total assertions: \(totalTests), Failed: \(failedTests)")
         exit(failedTests == 0 ? 0 : 1)
     }
