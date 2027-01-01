@@ -292,6 +292,241 @@ enum DarkPixelTheme {
 
         ctx.restoreGState()
     }
+
+    // MARK: - Dark-Pixel Context Menu Primitives & Stepped Perimeter Shimmer
+
+    static let menuSurface      = NSColor(calibratedWhite: 0.075, alpha: 0.988) // #131313
+    static let menuBorder       = NSColor(calibratedWhite: 0.173, alpha: 1.0)   // #2C2C2C
+    static let menuTopHi        = NSColor(calibratedWhite: 0.231, alpha: 1.0)   // #3B3B3B
+    static let menuBottomLo     = NSColor(calibratedWhite: 0.035, alpha: 1.0)   // #090909
+    static let menuOuterInk     = NSColor(calibratedWhite: 0.020, alpha: 1.0)   // #050505
+    static let menuRivet        = NSColor(calibratedWhite: 0.275, alpha: 1.0)   // #464646
+    static let menuHoverFill    = NSColor(calibratedWhite: 0.130, alpha: 1.0)   // #212121
+    static let menuHoverTopHi   = NSColor(calibratedWhite: 0.220, alpha: 1.0)   // #383838
+    static let menuHoverBotLo   = NSColor(calibratedWhite: 0.080, alpha: 1.0)   // #141414
+    static let menuDividerHi    = NSColor(calibratedWhite: 0.137, alpha: 1.0)   // #232323
+    static let menuDividerLo    = NSColor(calibratedWhite: 0.040, alpha: 1.0)   // #0A0A0A
+
+    /// Ordered clockwise `1pt` pixel ring tracing the structural border of `drawMenuPanel`
+    /// (inset 1pt inside the outer `#050505` silhouette). Starts at top-center (`x = width / 2`).
+    static func perimeterPixels(width: Int, height: Int, pixelRadius: Int) -> [(x: Int, y: Int)] {
+        guard width >= 10, height >= 10 else { return [] }
+        let iw = width - 2
+        let ih = height - 2
+        let maxR = min(pixelRadius, min(iw, ih) / 2 - 2)
+        let insets = cornerInsets(radius: max(0, maxR))
+        func rowInset(_ rowFromEdge: Int) -> Int {
+            rowFromEdge < insets.count ? insets[rowFromEdge] : 0
+        }
+
+        var ring: [(x: Int, y: Int)] = []
+        ring.reserveCapacity((iw + ih) * 2)
+
+        // 1. Top row (r = ih - 1, y = 1 + ih - 1): left -> right
+        let topInset = rowInset(0)
+        if iw - topInset * 2 > 0 {
+            let yTop = ih
+            for rx in topInset..<(iw - topInset) {
+                ring.append((x: 1 + rx, y: yTop))
+            }
+        }
+
+        // 2. Right side (r = ih - 2 down to 1): top -> bottom
+        if ih >= 3 {
+            for r in stride(from: ih - 2, through: 1, by: -1) {
+                let dEdge = min(r, ih - 1 - r)
+                let cur = rowInset(dEdge)
+                let outerNeighbor = (r < ih / 2) ? rowInset(r - 1) : rowInset(ih - 1 - (r + 1))
+                let bThick = max(1, outerNeighbor - cur)
+                let xStart = 1 + iw - cur - bThick
+                let xEnd = 1 + iw - 1 - cur
+                guard xStart <= xEnd else { continue }
+                let py = 1 + r
+                if r >= ih / 2 {
+                    for px in xStart...xEnd {
+                        ring.append((x: px, y: py))
+                    }
+                } else {
+                    for px in stride(from: xEnd, through: xStart, by: -1) {
+                        ring.append((x: px, y: py))
+                    }
+                }
+            }
+        }
+
+        // 3. Bottom row (r = 0, y = 1): right -> left
+        let botInset = rowInset(0)
+        if iw - botInset * 2 > 0 {
+            for rx in stride(from: iw - 1 - botInset, through: botInset, by: -1) {
+                ring.append((x: 1 + rx, y: 1))
+            }
+        }
+
+        // 4. Left side (r = 1 up to ih - 2): bottom -> top
+        if ih >= 3 {
+            for r in 1..<(ih - 1) {
+                let dEdge = min(r, ih - 1 - r)
+                let cur = rowInset(dEdge)
+                let outerNeighbor = (r < ih / 2) ? rowInset(r - 1) : rowInset(ih - 1 - (r + 1))
+                let bThick = max(1, outerNeighbor - cur)
+                let xStart = 1 + cur
+                let xEnd = 1 + cur + bThick - 1
+                guard xStart <= xEnd else { continue }
+                let py = 1 + r
+                if r < ih / 2 {
+                    for px in stride(from: xEnd, through: xStart, by: -1) {
+                        ring.append((x: px, y: py))
+                    }
+                } else {
+                    for px in xStart...xEnd {
+                        ring.append((x: px, y: py))
+                    }
+                }
+            }
+        }
+
+        guard ring.count > 4 else { return ring }
+        // Rotate clockwise ring so index 0 sits at top-center (x ≈ width / 2, y = height - 2)
+        let targetX = width / 2
+        let topY = ih
+        if let startIdx = ring.enumerated().min(by: { lhs, rhs in
+            let lPenalty = (lhs.element.y == topY ? 0 : 10_000) + abs(lhs.element.x - targetX)
+            let rPenalty = (rhs.element.y == topY ? 0 : 10_000) + abs(rhs.element.x - targetX)
+            return lPenalty < rPenalty
+        })?.offset, startIdx > 0 {
+            ring = Array(ring[startIdx...]) + Array(ring[..<startIdx])
+        }
+        return ring
+    }
+
+    /// Draws the unified Dark-Pixel context menu box with outer 1pt `#050505` stepped silhouette,
+    /// `#2C2C2C` structural border, `#131313` carbon body, optional subtle rivets, and a crisp
+    /// dual-comet `1pt` pixel border shimmer sweep (`shimmerProgress` in `0...1`).
+    static func drawMenuPanel(
+        in rect: NSRect,
+        pixelRadius: Int = 6,
+        shimmerProgress: CGFloat? = nil,
+        showRivets: Bool = true,
+        splitFromLeftEdge: Bool = false
+    ) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let x = floor(rect.minX)
+        let y = floor(rect.minY)
+        let w = Int(floor(rect.width))
+        let h = Int(floor(rect.height))
+        guard w >= 10, h >= 10 else { return }
+
+        // 1. Outer 1pt stepped ink silhouette (#050505) framing the floating panel against any wallpaper
+        drawSteppedBox(
+            in: NSRect(x: x, y: y, width: CGFloat(w), height: CGFloat(h)),
+            pixelRadius: pixelRadius + 1,
+            fill: menuOuterInk,
+            border: menuOuterInk,
+            topHighlight: menuOuterInk,
+            bottomShade: menuOuterInk,
+            showRivets: false
+        )
+
+        // 2. Inner carbon-black stepped menu body (#131313) + #2C2C2C structural border
+        drawSteppedBox(
+            in: NSRect(x: x + 1, y: y + 1, width: CGFloat(w - 2), height: CGFloat(h - 2)),
+            pixelRadius: pixelRadius,
+            fill: menuSurface,
+            border: menuBorder,
+            topHighlight: menuTopHi,
+            bottomShade: menuBottomLo,
+            rivetColor: menuRivet,
+            showRivets: showRivets
+        )
+
+        // 3. Optional dual-comet 1pt pixel border shimmer sweep (zero anti-aliasing!)
+        guard let rawProg = shimmerProgress, rawProg >= 0.0, rawProg <= 1.0 else { return }
+        var ring = perimeterPixels(width: w, height: h, pixelRadius: pixelRadius)
+        let n = ring.count
+        guard n >= 16 else { return }
+
+        if splitFromLeftEdge {
+            // Submenu originates from upper-left anchor next to parent trigger row
+            let anchorY = Int(Double(h) * 0.82)
+            if let idx = ring.enumerated().min(by: { lhs, rhs in
+                (lhs.element.x * 4 + abs(lhs.element.y - anchorY)) < (rhs.element.x * 4 + abs(rhs.element.y - anchorY))
+            })?.offset, idx > 0 {
+                ring = Array(ring[idx...]) + Array(ring[..<idx])
+            }
+        }
+
+        let eased = 1.0 - pow(1.0 - Double(rawProg), 2.2)
+        // Fade gracefully near convergence at bottom-center (t > 0.76)
+        let masterFade: CGFloat = rawProg > 0.76 ? max(0, 1.0 - (rawProg - 0.76) / 0.24) : 1.0
+        guard masterFade > 0.01 else { return }
+
+        let half = n / 2
+        let headDist = Int((eased * Double(half + 14)).rounded())
+        let headLen = 4
+        let tailLen = 22
+        let coolSilver = NSColor(calibratedRed: 0.78, green: 0.84, blue: 0.90, alpha: 1.0)
+
+        ctx.saveGState()
+        ctx.setShouldAntialias(false)
+
+        func paintComet(at ringIndex: Int, lag: Int) {
+            let strength: CGFloat
+            let tint: NSColor
+            if lag < headLen {
+                strength = 1.0 * masterFade
+                tint = .white
+            } else {
+                let u = CGFloat(lag - headLen) / CGFloat(tailLen)
+                strength = (1.0 - u) * (1.0 - u) * 0.82 * masterFade
+                tint = coolSilver
+            }
+            guard strength > 0.02 else { return }
+            let pt = ring[ringIndex]
+            let col = menuBorder.blended(withFraction: min(1.0, strength), of: tint) ?? tint
+            ctx.setFillColor(col.cgColor)
+            ctx.fill(CGRect(x: x + CGFloat(pt.x), y: y + CGFloat(pt.y), width: 1, height: 1))
+        }
+
+        let minStep = max(0, headDist - (headLen + tailLen - 1))
+        let maxStep = min(half, headDist)
+        if minStep <= maxStep {
+            for s in minStep...maxStep {
+                let lag = headDist - s
+                // Clockwise comet: index +s
+                paintComet(at: s % n, lag: lag)
+                // Counter-clockwise comet: index (n - s) % n
+                let ccw = (n - (s % n)) % n
+                if ccw != (s % n) {
+                    paintComet(at: ccw, lag: lag)
+                }
+            }
+        }
+
+        ctx.restoreGState()
+    }
+
+    /// Draws a recessed 2-row dark-pixel groove divider for `PixelContextMenu`.
+    static func drawMenuDivider(in rect: NSRect, withOrnament: Bool) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let x0 = floor(rect.minX) + 2
+        let w = floor(rect.width) - 4
+        guard w >= 12 else { return }
+        let midY = floor(rect.midY)
+
+        ctx.saveGState()
+        ctx.setShouldAntialias(false)
+        ctx.setFillColor(menuDividerLo.cgColor)
+        ctx.fill(CGRect(x: x0, y: midY, width: w, height: 1))
+        ctx.setFillColor(menuDividerHi.cgColor)
+        ctx.fill(CGRect(x: x0, y: midY - 1, width: w, height: 1))
+
+        if withOrnament && w >= 40 {
+            let cx = floor(x0 + w / 2.0) - 1
+            ctx.setFillColor(menuRivet.cgColor)
+            ctx.fill(CGRect(x: cx, y: midY - 1, width: 2, height: 2))
+        }
+        ctx.restoreGState()
+    }
 }
 
 /// Reusable dark-obsidian stepped pixel box view for expanded notch card modules.
@@ -384,9 +619,23 @@ final class PixelTrafficLightView: NSView {
         }
     }
 
+    /// Left margin reserved inside the view so the first 10×10 orb's solid body starts at `originOffsetX`
+    /// (`hudX + 0` in card coordinates) while outer glow halos on active states never clip.
+    var originOffsetX: CGFloat = 3.0 {
+        didSet {
+            if originOffsetX != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
+
     private var phase: Double = 0
 
     override var isOpaque: Bool { false }
+
+    static func allowsOuterHalo(for state: CatSessionState) -> Bool {
+        state != .idle
+    }
 
     /// Advances traffic-light animation phase (called from panel's existing frame timer ONLY while expanded).
     func step(dt: TimeInterval) {
@@ -395,13 +644,13 @@ final class PixelTrafficLightView: NSView {
     }
 
     /// Computes `(red, yellow, green)` lamp intensities in `0...1` for the current state & phase.
-    /// Intuitive traffic-light mapping: Red = Stop/Idle (calm dim breath) or Error (rapid alert flash),
-    /// Yellow = Thinking (warm amber pulse), Green = Working / Done (vibrant emerald go!).
+    /// Intuitive traffic-light mapping: Red = Stop/Idle (restrained ember standby breath, no harsh halo)
+    /// or Error (rapid crimson warning flash), Yellow = Thinking, Green = Working / Done.
     func lampIntensities() -> (red: CGFloat, yellow: CGFloat, green: CGFloat) {
         switch state {
         case .idle:
-            // Red light = stop / resting: calm, soft slow breathing on the left red orb; yellow & green unlit
-            let breath = 0.48 + 0.24 * (0.5 + 0.5 * sin(phase * 1.6))
+            // Calm low-saturation dark-ruby standby breath in 0.26...0.42 (never green, never harsh neon red!)
+            let breath = 0.34 + 0.08 * sin(phase * 1.4)
             return (CGFloat(breath), 0.0, 0.0)
 
         case .thinking:
@@ -439,10 +688,11 @@ final class PixelTrafficLightView: NSView {
         PixelFont.registerIfNeeded()
 
         let (rInt, yInt, gInt) = lampIntensities()
+        let showOuterHalo = Self.allowsOuterHalo(for: state)
 
         let textCol: NSColor
         switch state {
-        case .idle:     textCol = NSColor(calibratedWhite: 0.72, alpha: 1.0)
+        case .idle:     textCol = NSColor(calibratedWhite: 0.60, alpha: 1.0) // calm #9A9A9A
         case .thinking: textCol = NSColor(calibratedRed: 0.99, green: 0.86, blue: 0.46, alpha: 1.0)
         case .working:  textCol = NSColor(calibratedWhite: 0.95, alpha: 1.0)
         case .done:     textCol = NSColor(calibratedRed: 0.62, green: 0.96, blue: 0.76, alpha: 1.0)
@@ -452,25 +702,28 @@ final class PixelTrafficLightView: NSView {
         ctx.saveGState()
         ctx.setShouldAntialias(false)
 
-        // Frameless 3-orb pixel traffic light directly on #000000 (10x10 pixel jewels, 5pt spacing -> clean, airy!)
+        let ox = floor(originOffsetX)
         let lampY = floor((bounds.height - 10) / 2.0)
+        let redLitColor = state == .idle
+            ? NSColor(calibratedRed: 0.82, green: 0.26, blue: 0.30, alpha: 1.0)
+            : NSColor(calibratedRed: 1.00, green: 0.34, blue: 0.36, alpha: 1.0)
         let lampSpecs: [(x: CGFloat, intensity: CGFloat, deep: NSColor, lit: NSColor, hi: NSColor)] = [
             (
-                x: 2,
+                x: ox + 0,
                 intensity: rInt,
-                deep: NSColor(calibratedRed: 0.78, green: 0.16, blue: 0.22, alpha: 1.0),
-                lit:  NSColor(calibratedRed: 1.00, green: 0.34, blue: 0.36, alpha: 1.0),
-                hi:   NSColor(calibratedRed: 1.00, green: 0.76, blue: 0.76, alpha: 1.0)
+                deep: NSColor(calibratedRed: 0.72, green: 0.16, blue: 0.22, alpha: 1.0),
+                lit:  redLitColor,
+                hi:   NSColor(calibratedRed: 1.00, green: 0.74, blue: 0.74, alpha: 1.0)
             ),
             (
-                x: 17,
+                x: ox + 14,
                 intensity: yInt,
                 deep: NSColor(calibratedRed: 0.82, green: 0.56, blue: 0.08, alpha: 1.0),
                 lit:  NSColor(calibratedRed: 0.99, green: 0.79, blue: 0.22, alpha: 1.0),
                 hi:   NSColor(calibratedRed: 1.00, green: 0.95, blue: 0.68, alpha: 1.0)
             ),
             (
-                x: 32,
+                x: ox + 28,
                 intensity: gInt,
                 deep: NSColor(calibratedRed: 0.10, green: 0.62, blue: 0.34, alpha: 1.0),
                 lit:  NSColor(calibratedRed: 0.24, green: 0.88, blue: 0.52, alpha: 1.0),
@@ -479,18 +732,26 @@ final class PixelTrafficLightView: NSView {
         ]
 
         for lamp in lampSpecs {
-            drawPixelOrb(ctx, x: lamp.x, y: lampY, intensity: lamp.intensity, deep: lamp.deep, lit: lamp.lit, hi: lamp.hi)
+            drawPixelOrb(
+                ctx,
+                x: lamp.x,
+                y: lampY,
+                intensity: lamp.intensity,
+                deep: lamp.deep,
+                lit: lamp.lit,
+                hi: lamp.hi,
+                allowOuterHalo: showOuterHalo
+            )
         }
 
         ctx.restoreGState()
 
-        // Crisp status label right beside the 3 orbs (no box around it — pure frameless HUD harmony!)
         let attr = NSAttributedString(string: state.label, attributes: [
             .font: PixelFont.ofSize(12),
             .foregroundColor: textCol,
         ])
         let sz = attr.size()
-        let textX: CGFloat = 50
+        let textX: CGFloat = ox + 44
         let textY = floor((bounds.height - sz.height) / 2.0) - 0.5
         attr.draw(at: NSPoint(x: textX, y: textY))
     }
@@ -502,26 +763,24 @@ final class PixelTrafficLightView: NSView {
         intensity: CGFloat,
         deep: NSColor,
         lit: NSColor,
-        hi: NSColor
+        hi: NSColor,
+        allowOuterHalo: Bool
     ) {
         let t = max(0, min(1, intensity))
 
-        // Layered soft stepped pixel bloom directly onto pure #000000 when glowing
-        if t > 0.12 {
-            // Outer 14x14 soft pixel halo
+        // Layered soft stepped pixel bloom directly onto pure #000000 when glowing on active states
+        if allowOuterHalo && t > 0.12 {
             ctx.setFillColor(lit.withAlphaComponent(0.14 * t).cgColor)
             ctx.fill(CGRect(x: x + 1, y: y - 2, width: 8, height: 14))
             ctx.fill(CGRect(x: x - 2, y: y + 1, width: 14, height: 8))
             ctx.fill(CGRect(x: x - 1, y: y - 1, width: 12, height: 12))
 
-            // Inner 12x12 richer bloom
             ctx.setFillColor(lit.withAlphaComponent(0.28 * t).cgColor)
             ctx.fill(CGRect(x: x + 1, y: y - 1, width: 8, height: 12))
             ctx.fill(CGRect(x: x - 1, y: y + 1, width: 12, height: 8))
             ctx.fill(CGRect(x: x, y: y, width: 10, height: 10))
         }
 
-        // Sleek dark obsidian-glass unlit palette (neutral charcoal, never muddy olive/brown)
         let unlitRim  = NSColor(calibratedWhite: 0.18, alpha: 1.0)
         let unlitFill = NSColor(calibratedWhite: 0.11, alpha: 1.0)
 
@@ -548,10 +807,129 @@ final class PixelTrafficLightView: NSView {
             ctx.fill(CGRect(x: x + 2, y: y + 4, width: 2, height: 3))
         }
 
-        // Crisp 2x1 glass catchlight sparkle (non-flipped Y: upper-left is y + 7 / y + 6)
-        let gleamAlpha: CGFloat = 0.22 + 0.72 * t
+        // Crisp 2x1 glass catchlight sparkle
+        let gleamAlpha: CGFloat = 0.20 + 0.74 * t
         ctx.setFillColor(NSColor(calibratedWhite: 1.0, alpha: gleamAlpha).cgColor)
         ctx.fill(CGRect(x: x + 2, y: y + 7, width: 2, height: 1))
         ctx.fill(CGRect(x: x + 2, y: y + 6, width: 1, height: 1))
+    }
+}
+
+/// Zero-padding custom pixel HUD Row 2 view whose crisp `4×7` pixel chevron (`▸`) starts flush at `x = 0`
+/// (exact 1pt alignment with Row 1's first traffic-light orb and Row 3's quota window label), with a
+/// smooth `0.16s` vertical pixel slide-crossfade when activity copy changes.
+final class PixelActivityRowView: NSView {
+    private static let transitionDuration: TimeInterval = 0.16
+
+    private(set) var currentText: String = ""
+    private var chevronColor: NSColor = DarkPixelTheme.textMuted
+    private var textColor: NSColor = DarkPixelTheme.textSecondary
+
+    private var outgoingText: String?
+    private var outgoingChevronColor: NSColor = DarkPixelTheme.textMuted
+    private var outgoingTextColor: NSColor = DarkPixelTheme.textSecondary
+    private var transitionElapsed: TimeInterval = 0
+    private var transitionActive = false
+    private var hasContent = false
+
+    var isAnimating: Bool {
+        transitionActive
+    }
+
+    override var isOpaque: Bool { false }
+
+    func setContent(
+        text: String,
+        chevronColor: NSColor,
+        textColor: NSColor,
+        animated: Bool,
+        reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    ) {
+        if hasContent && text == currentText && chevronColor == self.chevronColor && textColor == self.textColor {
+            return
+        }
+        let textChanged = hasContent && (text != currentText)
+        if textChanged && animated && !reduceMotion {
+            outgoingText = currentText
+            outgoingChevronColor = self.chevronColor
+            outgoingTextColor = self.textColor
+            transitionElapsed = 0
+            transitionActive = true
+        } else {
+            outgoingText = nil
+            transitionElapsed = 0
+            transitionActive = false
+        }
+        currentText = text
+        self.chevronColor = chevronColor
+        self.textColor = textColor
+        hasContent = true
+        needsDisplay = true
+    }
+
+    func step(dt: TimeInterval) {
+        guard transitionActive else { return }
+        transitionElapsed += dt
+        if transitionElapsed >= Self.transitionDuration {
+            transitionActive = false
+            transitionElapsed = 0
+            outgoingText = nil
+        }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        PixelFont.registerIfNeeded()
+
+        if transitionActive, let outText = outgoingText {
+            let t = CGFloat(min(1.0, max(0.0, transitionElapsed / Self.transitionDuration)))
+            let eased = 1.0 - pow(1.0 - t, 3.0)
+            let outShiftY = ((eased * 3.0) * 2.0).rounded() / 2.0
+            let inShiftY = ((-3.0 * (1.0 - eased)) * 2.0).rounded() / 2.0
+            drawRowContent(ctx, text: outText, chevCol: outgoingChevronColor, txtCol: outgoingTextColor, alpha: 1.0 - eased, shiftY: outShiftY)
+            drawRowContent(ctx, text: currentText, chevCol: chevronColor, txtCol: textColor, alpha: eased, shiftY: inShiftY)
+        } else {
+            drawRowContent(ctx, text: currentText, chevCol: chevronColor, txtCol: textColor, alpha: 1.0, shiftY: 0)
+        }
+    }
+
+    private func drawRowContent(
+        _ ctx: CGContext,
+        text: String,
+        chevCol: NSColor,
+        txtCol: NSColor,
+        alpha: CGFloat,
+        shiftY: CGFloat
+    ) {
+        guard alpha > 0.01 else { return }
+        let h = floor(bounds.height)
+        let w = floor(bounds.width)
+        guard w >= 20, h >= 12 else { return }
+
+        // 1. Crisp 4×7 integer pixel chevron `▸` flush at x = 0
+        let chevY = floor((h - 7.0) / 2.0) + shiftY
+        ctx.saveGState()
+        ctx.setShouldAntialias(false)
+        ctx.setFillColor(chevCol.withAlphaComponent(chevCol.alphaComponent * alpha).cgColor)
+        ctx.fill(CGRect(x: 0, y: chevY,     width: 1, height: 7))
+        ctx.fill(CGRect(x: 1, y: chevY + 1, width: 1, height: 5))
+        ctx.fill(CGRect(x: 2, y: chevY + 2, width: 1, height: 3))
+        ctx.fill(CGRect(x: 3, y: chevY + 3, width: 1, height: 1))
+        ctx.restoreGState()
+
+        // 2. Single-line tail-truncated Fusion Pixel 12px caption at x = 9
+        let pStyle = NSMutableParagraphStyle()
+        pStyle.lineBreakMode = .byTruncatingTail
+        let font = PixelFont.ofSize(12)
+        let attr = NSAttributedString(string: text, attributes: [
+            .font: font,
+            .foregroundColor: txtCol.withAlphaComponent(txtCol.alphaComponent * alpha),
+            .paragraphStyle: pStyle,
+        ])
+        let sz = attr.size()
+        let textX: CGFloat = 9
+        let textY = floor((h - sz.height) / 2.0) - 0.5 + shiftY
+        attr.draw(in: NSRect(x: textX, y: textY, width: max(0, w - textX), height: ceil(sz.height) + 1))
     }
 }

@@ -143,6 +143,90 @@ struct UIMotionTestRunner {
             expect(bar.renderedRightText == "2轮 14m", "Numeric -> daily fallback must snap cleanly, got \(bar.renderedRightText)")
         }
 
+        runTest("Task2.MenuPerimeterHandlesDegenerateAndStandardSizes") {
+            expect(DarkPixelTheme.perimeterPixels(width: 4, height: 4, pixelRadius: 6).isEmpty, "Degenerate 4x4 rect must return empty perimeter")
+            let ring = DarkPixelTheme.perimeterPixels(width: 236, height: 320, pixelRadius: 6)
+            expect(ring.count > 900, "Expected full perimeter pixel count > 900, got \(ring.count)")
+            let unique = Set(ring.map { "\($0.x),\($0.y)" })
+            expect(unique.count == ring.count, "Perimeter ring must have zero duplicate pixels (\(unique.count) vs \(ring.count))")
+            var allConnected = true
+            for i in 0..<ring.count {
+                let a = ring[i]
+                let b = ring[(i + 1) % ring.count]
+                if max(abs(a.x - b.x), abs(a.y - b.y)) > 2 {
+                    allConnected = false
+                    break
+                }
+            }
+            expect(allConnected, "Every consecutive perimeter pixel pair (including wrap) must have Chebyshev distance <= 2")
+
+            // Offscreen bitmap verification across out-of-range, active, nil shimmerProgress, and tiny rect
+            if let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: 240, pixelsHigh: 220,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ), let gctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = gctx
+                for prog in [nil, CGFloat(-0.2), CGFloat(0.0), CGFloat(0.5), CGFloat(1.4)] {
+                    DarkPixelTheme.drawMenuPanel(
+                        in: NSRect(x: 0, y: 0, width: 236, height: 210),
+                        pixelRadius: 6,
+                        shimmerProgress: prog,
+                        showRivets: true,
+                        splitFromLeftEdge: false
+                    )
+                }
+                DarkPixelTheme.drawMenuPanel(
+                    in: NSRect(x: 0, y: 0, width: 4, height: 4),
+                    pixelRadius: 6,
+                    shimmerProgress: 0.5,
+                    showRivets: true,
+                    splitFromLeftEdge: true
+                )
+                DarkPixelTheme.drawMenuDivider(in: NSRect(x: 6, y: 50, width: 224, height: 9), withOrnament: true)
+                NSGraphicsContext.restoreGraphicsState()
+            }
+        }
+
+        runTest("Task2.IdleTrafficLightTonedDownWithoutGreenOrHalo") {
+            let tl = PixelTrafficLightView(frame: NSRect(x: 0, y: 0, width: 122, height: 20))
+            expect(tl.originOffsetX == 3.0, "Expected default originOffsetX == 3.0")
+            tl.state = .idle
+            for _ in 0..<20 {
+                let (r, y, g) = tl.lampIntensities()
+                expect(y == 0 && g == 0, "Idle lamp must never light yellow or green")
+                expect(r >= 0.25 && r <= 0.43, "Idle red breath must stay restrained in 0.25...0.43, got \(r)")
+                tl.step(dt: 0.25)
+            }
+            expect(!PixelTrafficLightView.allowsOuterHalo(for: .idle), "Idle state must suppress outer 14x14 neon halo")
+            expect(PixelTrafficLightView.allowsOuterHalo(for: .thinking), "Thinking state keeps outer halo")
+            expect(PixelTrafficLightView.allowsOuterHalo(for: .working), "Working state keeps outer halo")
+            expect(PixelTrafficLightView.allowsOuterHalo(for: .error), "Error state keeps outer halo")
+
+            tl.state = .error
+            var maxErr: CGFloat = 0
+            for _ in 0..<12 {
+                maxErr = max(maxErr, tl.lampIntensities().red)
+                tl.step(dt: 0.1)
+            }
+            expect(maxErr >= 0.99, "Error red flash must still reach full warning intensity")
+        }
+
+        runTest("Task2.PixelActivityRowViewTransitionAndSnap") {
+            let row = PixelActivityRowView(frame: NSRect(x: 0, y: 0, width: 172, height: 18))
+            row.setContent(text: "Antigravity · 待命", chevronColor: .gray, textColor: .lightGray, animated: false, reduceMotion: false)
+            expect(row.currentText == "Antigravity · 待命" && !row.isAnimating, "Initial snap must not animate")
+
+            row.setContent(text: "正在 阅读文件", chevronColor: .cyan, textColor: .white, animated: true, reduceMotion: false)
+            expect(row.currentText == "正在 阅读文件" && row.isAnimating, "Animated text change must start transition")
+            row.step(dt: 0.20)
+            expect(!row.isAnimating, "Activity row transition must finish within 0.20s")
+
+            row.setContent(text: "完成 编辑代码", chevronColor: .green, textColor: .white, animated: true, reduceMotion: true)
+            expect(row.currentText == "完成 编辑代码" && !row.isAnimating, "Reduce motion must skip transition")
+        }
+
         print("Total assertions: \(totalTests), Failed: \(failedTests)")
         exit(failedTests == 0 ? 0 : 1)
     }
