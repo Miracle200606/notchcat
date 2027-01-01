@@ -29,6 +29,28 @@ private func runTest(_ name: String, _ body: () throws -> Void) {
 
 @main
 struct UIMotionTestRunner {
+    private static func renderBitmap1x(_ view: NSView) -> NSBitmapImageRep? {
+        let w = Int(ceil(view.bounds.width))
+        let h = Int(ceil(view.bounds.height))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ), let gctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = gctx
+        view.draw(view.bounds)
+        NSGraphicsContext.restoreGraphicsState()
+        return rep
+    }
+
+    private static func pixelLuminance(_ rep: NSBitmapImageRep, viewX: Int, viewY: Int) -> Double {
+        let bmpY = rep.pixelsHigh - 1 - viewY
+        guard viewX >= 0, viewX < rep.pixelsWide, bmpY >= 0, bmpY < rep.pixelsHigh,
+              let c = rep.colorAt(x: viewX, y: bmpY)?.usingColorSpace(.sRGB) else { return 0 }
+        return 0.2126 * Double(c.redComponent) + 0.7152 * Double(c.greenComponent) + 0.0722 * Double(c.blueComponent)
+    }
+
     static func main() {
         PixelFont.registerIfNeeded()
 
@@ -228,43 +250,68 @@ struct UIMotionTestRunner {
         }
 
         runTest("Task3.MenuRowWaterfallAndShimmerTimeline") {
-            let r0 = PixelMenuContentView.rowRevealState(index: 0, elapsed: 0.02, reduceMotion: false)
-            let r10 = PixelMenuContentView.rowRevealState(index: 10, elapsed: 0.02, reduceMotion: false)
-            expect(r0.alpha > r10.alpha, "Row 0 must reveal ahead of row 10 at t=0.02s (\(r0.alpha) vs \(r10.alpha))")
-            expect(r0.offsetY < r10.offsetY, "Row 0 must have settled further down than row 10 (\(r0.offsetY) vs \(r10.offsetY))")
+            let size = NSSize(width: 236, height: 320)
+            // Stage 1 (t = 0.03s): compact 14pt horizontal pixel bar expanding around pivotX, width quantized to 2pt/4pt
+            let f1 = PixelMenuContentView.computeOpenFrame(size: size, pivotX: 118, isSubmenu: false, openedLeft: false, elapsed: 0.03, reduceMotion: false)
+            expect(!f1.isSettled, "Frame at 0.03s must not be settled")
+            expect(f1.boxRect.height == 14.0, "Stage 1 height must be compact 14pt bar, got \(f1.boxRect.height)")
+            expect(f1.boxRect.width > 28 && f1.boxRect.width < 236, "Stage 1 width must be mid-horizontal-snap, got \(f1.boxRect.width)")
+            expect(f1.boxRect.maxY == 320, "Top edge must stay anchored at size.height")
+            expect(f1.ignitionCoreAlpha > 0.2, "Stage 1 horizontal bar must glow with ignition core")
 
-            for i in 0..<20 {
-                let mid = PixelMenuContentView.rowRevealState(index: i, elapsed: 0.08, reduceMotion: false)
-                let rem = (mid.offsetY * 2.0).truncatingRemainder(dividingBy: 1.0)
-                expect(abs(rem) < 0.0001 && mid.offsetY >= 0.0 && mid.offsetY <= 4.0, "offsetY must be 0.5pt-quantized in 0...4, got \(mid.offsetY)")
-                let settled = PixelMenuContentView.rowRevealState(index: i, elapsed: 0.28, reduceMotion: false)
-                expect(abs(settled.alpha - 1.0) < 0.001 && settled.offsetY == 0.0, "All rows must settle by 0.28s")
+            // Stage 2 (t = 0.14s): full 236pt width, height quantized to 4pt steps rolling downward with scanline
+            let f2 = PixelMenuContentView.computeOpenFrame(size: size, pivotX: 118, isSubmenu: false, openedLeft: false, elapsed: 0.14, reduceMotion: false)
+            expect(f2.boxRect.width == 236, "Stage 2 width must be full 236pt, got \(f2.boxRect.width)")
+            expect(f2.boxRect.height > 60 && f2.boxRect.height < 320, "Stage 2 height must be mid-roll-down, got \(f2.boxRect.height)")
+            expect(f2.boxRect.height.truncatingRemainder(dividingBy: 4.0) == 0, "Stage 2 height must be quantized to 4pt pixel steps, got \(f2.boxRect.height)")
+            expect(f2.scanlineAlpha > 0.5, "Stage 2 advancing bottom lip must show bright pixel scanline")
+
+            // Settled (t = 0.26s) & Reduce Motion (t = 0.0s)
+            let fSettled = PixelMenuContentView.computeOpenFrame(size: size, pivotX: 118, isSubmenu: false, openedLeft: false, elapsed: 0.26, reduceMotion: false)
+            expect(fSettled.isSettled && fSettled.boxRect == NSRect(origin: .zero, size: size) && fSettled.scanlineAlpha == 0, "Open frame must settle cleanly by 0.26s")
+            let fRM = PixelMenuContentView.computeOpenFrame(size: size, pivotX: 118, isSubmenu: false, openedLeft: false, elapsed: 0.0, reduceMotion: true)
+            expect(fRM.isSettled && fRM.boxRect == NSRect(origin: .zero, size: size), "Reduce motion must immediately start settled at full size")
+
+            // Extreme pivot clamping (pivotX = 0 and pivotX = 236) + short submenu (height = 28)
+            for px in [CGFloat(0), CGFloat(236)] {
+                let fe = PixelMenuContentView.computeOpenFrame(size: size, pivotX: px, isSubmenu: false, openedLeft: false, elapsed: 0.02, reduceMotion: false)
+                expect(fe.boxRect.minX >= 0 && fe.boxRect.maxX <= 236 && fe.boxRect.width >= 24, "Extreme pivot \(px) must stay strictly inside [0, 236]: \(fe.boxRect)")
             }
+            let subLeft = PixelMenuContentView.computeOpenFrame(size: NSSize(width: 156, height: 132), pivotX: 156, isSubmenu: true, openedLeft: true, elapsed: 0.02, reduceMotion: false)
+            expect(subLeft.boxRect.maxX == 156 && subLeft.boxRect.minX > 0, "Left-opened submenu must expand leftward from right edge: \(subLeft.boxRect)")
 
-            let rm = PixelMenuContentView.rowRevealState(index: 12, elapsed: 0.0, reduceMotion: true)
-            expect(rm.alpha == 1.0 && rm.offsetY == 0.0, "Reduce motion must immediately reveal rows at full opacity and 0 offset")
+            // Mid-unfold close reversal (startRect height = 140 -> must fold upward from <=140 without jumping to 320, ending in spark -> finished)
+            let partialRect = NSRect(x: 0, y: 180, width: 236, height: 140)
+            let c1 = PixelMenuContentView.computeCloseFrame(startRect: partialRect, pivotX: 100, isSubmenu: false, openedLeft: false, elapsed: 0.03, reduceMotion: false)
+            expect(!c1.finished && c1.state.boxRect.height <= 140 && c1.state.boxRect.height > 12, "Mid-unfold close must fold from live height <=140, got \(c1.state.boxRect.height)")
+            let cSpark = PixelMenuContentView.computeCloseFrame(startRect: NSRect(origin: .zero, size: size), pivotX: 100, isSubmenu: false, openedLeft: false, elapsed: 0.146, reduceMotion: false)
+            expect(cSpark.state.sparkRect != nil, "Close tail must emit 4x4 pixel spark right before finishing")
+            let cDone = PixelMenuContentView.computeCloseFrame(startRect: NSRect(origin: .zero, size: size), pivotX: 100, isSubmenu: false, openedLeft: false, elapsed: 0.165, reduceMotion: false)
+            expect(cDone.finished, "Close animation must complete by 0.165s")
 
+            // Bitmap verification: mid-unfold at t = 0.08s must NOT draw any pixels below current boxRect.minY!
             let entries: [PixelMenuEntry] = [
                 .header(text: "NotchCat v1.3.5"),
                 .divider,
                 .action(id: "open", title: "打开 Antigravity", icon: .antigravity),
                 .action(id: "q5", title: "5 小时额度 · 79%", icon: .star, checked: true),
-                .volumeBar(percent: 70, isMuted: false, onToggleMute: {}, onChange: { _ in }),
+                .action(id: "quit", title: "退出 NotchCat", icon: .exit),
             ]
-            let mainContent = PixelMenuContentView(entries: entries, width: 236, isSubmenu: false)
-            expect(mainContent.shimmerProgress == 0.0, "Main menu shimmer starts at 0.0")
-            mainContent.advanceTimelineForTesting(dt: 0.21)
-            expect((mainContent.shimmerProgress ?? -1) > 0.45 && (mainContent.shimmerProgress ?? 2) < 0.55, "Main menu shimmer ~0.5 at 0.21s")
-            mainContent.advanceTimelineForTesting(dt: 0.25)
-            expect(mainContent.shimmerProgress == nil, "Main menu shimmer finishes after 0.42s")
-
-            let subContent = PixelMenuContentView(
-                entries: [.breedOption(breed: .tuxedo, selected: true, handler: {})],
-                width: 156,
-                isSubmenu: true
-            )
-            subContent.advanceTimelineForTesting(dt: 0.34)
-            expect(subContent.shimmerProgress == nil, "Submenu shimmer finishes after 0.32s")
+            let mainContent = PixelMenuContentView(entries: entries, width: 236, isSubmenu: false, reduceMotion: false)
+            mainContent.configureUnfold(pivotX: 118, openedLeft: false)
+            mainContent.advanceTimelineForTesting(dt: 0.09)
+            let curBox = mainContent.currentUnfoldState.boxRect
+            expect(curBox.minY > 30, "Expected partially unfolded box at t=0.09s, got \(curBox)")
+            if let rep = renderBitmap1x(mainContent) {
+                var leakedBelowBox = false
+                for y in 2..<max(3, Int(curBox.minY) - 2) {
+                    if pixelLuminance(rep, viewX: 80, viewY: y) > 0.02 {
+                        leakedBelowBox = true
+                        break
+                    }
+                }
+                expect(!leakedBelowBox, "Zero menu pixels may leak below unfolded boxRect.minY (\(curBox.minY))")
+            }
         }
 
         runTest("Task3.OpenMenuUpdateEntriesDoesNotReplayEntranceCascade") {
@@ -333,30 +380,6 @@ struct UIMotionTestRunner {
             let working = SessionSnapshot(activeSource: .antigravity, state: .working, lastTool: "default_api:edit_file", turnStartedAt: Date(), lastTurnDuration: nil)
             let c3 = NotchCatPanelController.activityRowCopy(for: working)
             expect(c3.text == "正在 编辑代码", "Expected '正在 编辑代码', got \(c3.text)")
-        }
-
-        // Helper to render an NSView at 1x into an RGBA NSBitmapImageRep and inspect pixel luminance
-        func renderBitmap1x(_ view: NSView) -> NSBitmapImageRep? {
-            let w = Int(ceil(view.bounds.width))
-            let h = Int(ceil(view.bounds.height))
-            guard let rep = NSBitmapImageRep(
-                bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
-                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0
-            ), let gctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = gctx
-            view.draw(view.bounds)
-            NSGraphicsContext.restoreGraphicsState()
-            return rep
-        }
-
-        func pixelLuminance(_ rep: NSBitmapImageRep, viewX: Int, viewY: Int) -> Double {
-            // NSBitmapImageRep colorAt(x:y:) uses top-down y (0 = top), whereas non-flipped NSView uses bottom-up y
-            let bmpY = rep.pixelsHigh - 1 - viewY
-            guard viewX >= 0, viewX < rep.pixelsWide, bmpY >= 0, bmpY < rep.pixelsHigh,
-                  let c = rep.colorAt(x: viewX, y: bmpY)?.usingColorSpace(.sRGB) else { return 0 }
-            return 0.2126 * Double(c.redComponent) + 0.7152 * Double(c.greenComponent) + 0.0722 * Double(c.blueComponent)
         }
 
         runTest("ReviewFix.UnhoveredOrFastClickDrawsWhiteFlashBand") {

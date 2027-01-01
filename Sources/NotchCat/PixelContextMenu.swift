@@ -106,6 +106,7 @@ final class PixelContextMenu: NSObject {
             y: max(0.0, min(size.height, screenPoint.y - contentOrigin.y))
         )
         self.mainPivot = pivot
+        content.configureUnfold(pivotX: pivot.x, openedLeft: false)
 
         self.mainView = content
         self.mainPanel = panel
@@ -115,7 +116,7 @@ final class PixelContextMenu: NSObject {
         content.startMicroMotion()
         panel.displayIfNeeded()
         panel.orderFrontRegardless()
-        animateIn(content: content, pivot: pivot, offsetX: 0, offsetY: 0, isSubmenu: false)
+        animateIn(content: content)
 
         installMonitors()
     }
@@ -132,16 +133,15 @@ final class PixelContextMenu: NSObject {
             y: max(0.0, min(newSize.height, anchorPoint.y - newContentOrigin.y))
         )
         mainPivot = updatedPivot
+        content.configureUnfold(pivotX: updatedPivot.x, openedLeft: false)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        panel.setFrame(newPanelFrame, display: true)
         if let containerLayer = panel.contentView?.layer {
             containerLayer.frame = NSRect(origin: .zero, size: newPanelFrame.size)
         }
         content.frame = NSRect(x: Self.panelPad, y: Self.panelPad, width: newSize.width, height: newSize.height)
-        if let layer = content.layer {
-            layer.shadowPath = CGPath(rect: CGRect(origin: .zero, size: newSize), transform: nil)
-        }
+        content.invalidateShadowCache()
+        panel.setFrame(newPanelFrame, display: true)
         CATransaction.commit()
     }
 
@@ -154,17 +154,16 @@ final class PixelContextMenu: NSObject {
 
         let closingPanel = mainPanel
         let closingView = mainView
-        let pivot = mainPivot
         mainPanel = nil
         mainView = nil
         isOpen = false
 
-        closingView?.stopMicroMotion()
         if let closingPanel, let closingView {
             closingPanel.ignoresMouseEvents = true
             if animated {
-                animateOut(panel: closingPanel, content: closingView, pivot: pivot, offsetX: 0, offsetY: 0, isSubmenu: false)
+                animateOut(panel: closingPanel, content: closingView)
             } else {
+                closingView.stopMicroMotion()
                 closingPanel.orderOut(nil)
             }
         }
@@ -221,11 +220,12 @@ final class PixelContextMenu: NSObject {
         subPivot = pivot
         subView = content
         subPanel = panel
+        content.configureUnfold(pivotX: pivot.x, openedLeft: openedLeft)
 
         content.startMicroMotion()
         panel.displayIfNeeded()
         panel.orderFrontRegardless()
-        animateIn(content: content, pivot: pivot, offsetX: openedLeft ? 10 : -10, offsetY: 0, isSubmenu: true)
+        animateIn(content: content)
     }
 
     private func hideSubmenu(animated: Bool = true) {
@@ -236,15 +236,13 @@ final class PixelContextMenu: NSObject {
             subView = nil
             return
         }
-        let pivot = subPivot
-        let openedLeft = submenuOpenedLeft
         subPanel = nil
         subView = nil
-        closingView.stopMicroMotion()
         closingPanel.ignoresMouseEvents = true
         if animated {
-            animateOut(panel: closingPanel, content: closingView, pivot: pivot, offsetX: openedLeft ? 7 : -7, offsetY: 0, isSubmenu: true)
+            animateOut(panel: closingPanel, content: closingView)
         } else {
+            closingView.stopMicroMotion()
             closingPanel.orderOut(nil)
         }
     }
@@ -291,123 +289,68 @@ final class PixelContextMenu: NSObject {
         return panel
     }
 
-    /// Scales around `pivot` (in content-local coords) without mutating AppKit's `layer.anchorPoint`.
-    private func makePivotTransform(pivot: CGPoint, scaleX: CGFloat, scaleY: CGFloat, tx: CGFloat, ty: CGFloat) -> CATransform3D {
-        var t = CATransform3DIdentity
-        t = CATransform3DTranslate(t, pivot.x + tx, pivot.y + ty, 0)
-        t = CATransform3DScale(t, scaleX, scaleY, 1.0)
-        t = CATransform3DTranslate(t, -pivot.x, -pivot.y, 0)
-        return t
-    }
-
-    private func animateIn(content: NSView, pivot: CGPoint, offsetX: CGFloat, offsetY: CGFloat, isSubmenu: Bool) {
+    private func animateIn(content: PixelMenuContentView) {
         guard let layer = content.layer else { return }
 
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.opacity = 1.0
+        layer.transform = CATransform3DIdentity
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer.opacity = 1.0
-            layer.transform = CATransform3DIdentity
             let fade = CABasicAnimation(keyPath: "opacity")
             fade.fromValue = 0.0
             fade.toValue = 1.0
             fade.duration = 0.08
             fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
             layer.add(fade, forKey: "popOpacity")
-            CATransaction.commit()
-            return
         }
-
-        let startTransform = makePivotTransform(
-            pivot: pivot,
-            scaleX: isSubmenu ? 0.86 : 0.80,
-            scaleY: isSubmenu ? 0.92 : 0.74,
-            tx: offsetX,
-            ty: isSubmenu ? offsetY : (offsetY + 4.0)
-        )
-
-        let spring = CASpringAnimation(keyPath: "transform")
-        spring.fromValue = NSValue(caTransform3D: startTransform)
-        spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
-        spring.mass = 0.56
-        spring.stiffness = 620
-        spring.damping = 24
-        spring.initialVelocity = isSubmenu ? 2.0 : 2.6
-        spring.duration = spring.settlingDuration
-
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0.0
-        fade.toValue = 1.0
-        fade.duration = isSubmenu ? 0.08 : 0.09
-        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.opacity = 1.0
-        layer.transform = CATransform3DIdentity
-        layer.add(spring, forKey: "popTransform")
-        layer.add(fade, forKey: "popOpacity")
         CATransaction.commit()
     }
 
-    private func animateOut(panel: MenuPanel, content: NSView, pivot: CGPoint, offsetX: CGFloat, offsetY: CGFloat, isSubmenu: Bool) {
+    private func animateOut(panel: MenuPanel, content: PixelMenuContentView) {
         guard let layer = content.layer else {
+            content.stopMicroMotion()
             panel.orderOut(nil)
             return
         }
         closingPanels.append(panel)
 
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let duration: CFTimeInterval = reduceMotion ? 0.07 : (isSubmenu ? 0.09 : 0.11)
-        let currentOpacity = layer.presentation()?.opacity ?? layer.opacity
-        let currentTransform = layer.presentation()?.transform ?? layer.transform
-        let endTransform = makePivotTransform(
-            pivot: pivot,
-            scaleX: isSubmenu ? 0.86 : 0.84,
-            scaleY: isSubmenu ? 0.92 : 0.80,
-            tx: offsetX,
-            ty: isSubmenu ? offsetY : (offsetY + 2.0)
-        )
-
         var cleanedUp = false
-        let finish: () -> Void = { [weak self, weak panel] in
+        let finish: () -> Void = { [weak self, weak panel, weak content] in
             guard !cleanedUp else { return }
             cleanedUp = true
+            content?.stopMicroMotion()
             guard let panel else { return }
             panel.orderOut(nil)
             self?.closingPanels.removeAll { $0 === panel }
         }
 
-        CATransaction.begin()
-        CATransaction.setCompletionBlock {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            content.stopMicroMotion()
+            let duration: CFTimeInterval = 0.07
+            let currentOpacity = layer.presentation()?.opacity ?? layer.opacity
+            CATransaction.begin()
+            CATransaction.setCompletionBlock {
+                DispatchQueue.main.async(execute: finish)
+            }
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = currentOpacity
+            fade.toValue = 0.0
+            fade.duration = duration
+            fade.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
+            layer.add(fade, forKey: "popOpacity")
+            CATransaction.setDisableActions(true)
+            layer.opacity = 0.0
+            CATransaction.commit()
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.06, execute: finish)
+            return
+        }
+
+        // 120Hz two-stage stepped pixel fold-up -> horizontal beam collapse -> 4x4 white pixel spark!
+        content.beginPixelFoldClose(holdFlash: content.hasClickedItem) {
             DispatchQueue.main.async(execute: finish)
         }
-
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = currentOpacity
-        fade.toValue = 0.0
-        fade.duration = duration
-        fade.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
-        layer.add(fade, forKey: "popOpacity")
-
-        if !reduceMotion {
-            let shrink = CABasicAnimation(keyPath: "transform")
-            shrink.fromValue = NSValue(caTransform3D: currentTransform)
-            shrink.toValue = NSValue(caTransform3D: endTransform)
-            shrink.duration = duration
-            shrink.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
-            layer.add(shrink, forKey: "popTransform")
-        }
-
-        CATransaction.setDisableActions(true)
-        layer.opacity = 0.0
-        if !reduceMotion {
-            layer.transform = endTransform
-        }
-        CATransaction.commit()
-
-        // Safety fallback in case Core Animation skips completion on display sleep / space change.
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.06, execute: finish)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: finish)
     }
 
     private func clampedOrigin(preferredTopLeft: NSPoint, size: NSSize, allowAboveVisibleTop: Bool = false) -> NSPoint {
@@ -507,9 +450,17 @@ final class PixelContextMenu: NSObject {
     }
 }
 
-/// Inner view rendering the Dark-Pixel stepped carbon menu box, dual-comet border shimmer,
-/// top-to-bottom staggered waterfall row reveal, gliding dark keycap highlight, and silver pixel volume bar.
+/// Inner view rendering the Dark-Pixel stepped carbon menu box with a 120Hz zero-blur two-stage
+/// stepped-pixel box unfold, bright bottom scanline reveal, crowning border shimmer, and reverse fold-to-spark close.
 final class PixelMenuContentView: NSView {
+    struct UnfoldFrameState: Equatable {
+        let boxRect: NSRect
+        let scanlineAlpha: CGFloat
+        let ignitionCoreAlpha: CGFloat
+        let sparkRect: NSRect?
+        let isSettled: Bool
+    }
+
     var onDismiss: (() -> Void)?
     var onHoverSubmenuTrigger: ((NSRect) -> Void)?
     var onHoverNonSubmenu: (() -> Void)?
@@ -525,12 +476,24 @@ final class PixelMenuContentView: NSView {
     private var localVolumePercent: Int = 70
     private var localVolumeMuted: Bool = false
 
-    // Smooth 60Hz menu timeline & micro-motion (runs ONLY while menu is open -> zero idle cost when closed)
+    // Adaptive 120Hz (during pixel unfold/fold) -> 60Hz (settled hover micro-motion) timeline
     private var microTimer: Timer?
+    private var timerHighRate = false
     private var lastMicroTime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var animPhase: Double = 0
     private var openElapsed: TimeInterval = 0
     private var reduceMotionActive = false
+    private var unfoldPivotX: CGFloat = 118
+    private var submenuOpenedLeft = false
+    private var lastShadowRect: NSRect = .null
+
+    // Reverse pixel fold-close state
+    private var isClosing = false
+    private var closeElapsed: TimeInterval = 0
+    private var closeHoldRemaining: TimeInterval = 0
+    private var closeStartRect: NSRect = .zero
+    private var closeCompletion: (() -> Void)?
+
     private var visualHoverY: CGFloat?
     private var visualHoverAlpha: CGFloat = 0
     private var lastCursorBob: Int = 0
@@ -541,15 +504,165 @@ final class PixelMenuContentView: NSView {
     private static let rowHeightSection: CGFloat = 17
     private static let rowHeightDivider: CGFloat = 9
     private static let rowHeightVolume: CGFloat = 26
-    private static let cascadeCompleteTime: TimeInterval = 0.27
 
-    private var shimmerDuration: TimeInterval {
-        isSubmenu ? 0.32 : 0.42
+    var hasClickedItem: Bool {
+        clickedIndex != nil
+    }
+
+    private var openUnfoldDuration: TimeInterval {
+        isSubmenu ? 0.19 : 0.25
+    }
+
+    private var postUnfoldShimmerDuration: TimeInterval {
+        isSubmenu ? 0.18 : 0.22
     }
 
     var shimmerProgress: CGFloat? {
-        guard !reduceMotionActive, openElapsed < shimmerDuration else { return nil }
-        return CGFloat(max(0.0, min(1.0, openElapsed / shimmerDuration)))
+        guard !reduceMotionActive, !isClosing else { return nil }
+        let postStart = openUnfoldDuration * 0.85
+        let totalEnd = postStart + postUnfoldShimmerDuration
+        guard openElapsed >= postStart, openElapsed < totalEnd else { return nil }
+        return CGFloat(max(0.0, min(1.0, (openElapsed - postStart) / postUnfoldShimmerDuration)))
+    }
+
+    var currentUnfoldState: UnfoldFrameState {
+        if isClosing {
+            if closeHoldRemaining > 0 {
+                return UnfoldFrameState(
+                    boxRect: closeStartRect,
+                    scanlineAlpha: 0,
+                    ignitionCoreAlpha: 0,
+                    sparkRect: nil,
+                    isSettled: false
+                )
+            }
+            return Self.computeCloseFrame(
+                startRect: closeStartRect,
+                pivotX: unfoldPivotX,
+                isSubmenu: isSubmenu,
+                openedLeft: submenuOpenedLeft,
+                elapsed: closeElapsed,
+                reduceMotion: reduceMotionActive
+            ).state
+        }
+        return Self.computeOpenFrame(
+            size: preferredSize,
+            pivotX: unfoldPivotX,
+            isSubmenu: isSubmenu,
+            openedLeft: submenuOpenedLeft,
+            elapsed: openElapsed,
+            reduceMotion: reduceMotionActive
+        )
+    }
+
+    static func computeOpenFrame(
+        size: NSSize,
+        pivotX: CGFloat,
+        isSubmenu: Bool,
+        openedLeft: Bool,
+        elapsed: TimeInterval,
+        reduceMotion: Bool
+    ) -> UnfoldFrameState {
+        let fullRect = NSRect(origin: .zero, size: size)
+        let totalDur: TimeInterval = isSubmenu ? 0.19 : 0.25
+        if reduceMotion || elapsed >= totalDur || size.width < 20 || size.height < 14 {
+            return UnfoldFrameState(boxRect: fullRect, scanlineAlpha: 0, ignitionCoreAlpha: 0, sparkRect: nil, isSettled: true)
+        }
+
+        if isSubmenu {
+            let u1 = min(1.0, max(0.0, elapsed / 0.065))
+            let e1 = CGFloat(1.0 - pow(1.0 - u1, 2.2))
+            let minW = min(size.width, 24.0)
+            let rawW = minW + (size.width - minW) * e1
+            let curW = u1 >= 0.98 ? size.width : min(size.width, max(minW, floor(rawW / 4.0) * 4.0))
+            let boxLeft: CGFloat = openedLeft ? (size.width - curW) : 0.0
+
+            let minH = min(size.height, 22.0)
+            let u2 = min(1.0, max(0.0, (elapsed - 0.045) / 0.145))
+            let e2 = CGFloat(1.0 - pow(1.0 - u2, 2.4))
+            let rawH = minH + (size.height - minH) * e2
+            let curH = u2 >= 0.985 ? size.height : min(size.height, max(minH, floor(rawH / 4.0) * 4.0))
+
+            let rect = NSRect(x: boxLeft, y: size.height - curH, width: curW, height: curH)
+            let core: CGFloat = u2 < 0.20 ? CGFloat(1.0 - u2 / 0.20) : 0.0
+            let scan: CGFloat = u2 <= 0.01 ? 0.0 : (u2 > 0.80 ? CGFloat(max(0.0, 1.0 - (u2 - 0.80) / 0.20)) : 1.0)
+            return UnfoldFrameState(boxRect: rect, scanlineAlpha: scan, ignitionCoreAlpha: core, sparkRect: nil, isSettled: false)
+        }
+
+        // Main menu Stage 1 (0...0.075s): horizontal pixel bar snap around right-click pivotX
+        let ax = max(16.0, min(size.width - 16.0, floor(pivotX)))
+        let startW = min(size.width, 28.0)
+        let startLeft = max(0.0, min(size.width - startW, ax - startW * 0.5))
+        let startRight = startLeft + startW
+
+        let u1 = min(1.0, max(0.0, elapsed / 0.075))
+        let e1 = CGFloat(1.0 - pow(1.0 - u1, 2.4))
+        let boxLeft: CGFloat = u1 >= 0.98 ? 0.0 : floor((startLeft * (1.0 - e1)) / 2.0) * 2.0
+        let boxRight: CGFloat = u1 >= 0.98 ? size.width : ceil((startRight + (size.width - startRight) * e1) / 2.0) * 2.0
+        let curW = max(startW, min(size.width, boxRight - boxLeft))
+
+        // Main menu Stage 2 (0.060...0.250s): 4pt-quantized vertical stepped pixel roll-down + scanline
+        let minH = min(size.height, 14.0)
+        let u2 = min(1.0, max(0.0, (elapsed - 0.060) / 0.190))
+        let e2 = CGFloat(1.0 - pow(1.0 - u2, 2.5))
+        let rawH = minH + (size.height - minH) * e2
+        let curH = u2 >= 0.985 ? size.height : min(size.height, max(minH, floor(rawH / 4.0) * 4.0))
+
+        let rect = NSRect(x: boxLeft, y: size.height - curH, width: curW, height: curH)
+        let core: CGFloat = u2 < 0.18 ? CGFloat(1.0 - u2 / 0.18) : 0.0
+        let scan: CGFloat = u2 <= 0.01 ? 0.0 : (u2 > 0.80 ? CGFloat(max(0.0, 1.0 - (u2 - 0.80) / 0.20)) : 1.0)
+        return UnfoldFrameState(boxRect: rect, scanlineAlpha: scan, ignitionCoreAlpha: core, sparkRect: nil, isSettled: false)
+    }
+
+    static func computeCloseFrame(
+        startRect: NSRect,
+        pivotX: CGFloat,
+        isSubmenu: Bool,
+        openedLeft: Bool,
+        elapsed: TimeInterval,
+        reduceMotion: Bool
+    ) -> (state: UnfoldFrameState, finished: Bool) {
+        if reduceMotion || startRect.width < 12 || startRect.height < 10 {
+            return (UnfoldFrameState(boxRect: startRect, scanlineAlpha: 0, ignitionCoreAlpha: 0, sparkRect: nil, isSettled: true), elapsed >= 0.07)
+        }
+
+        let foldUpEnd: TimeInterval = isSubmenu ? 0.070 : 0.095
+        let horizEnd: TimeInterval = isSubmenu ? 0.110 : 0.140
+        let sparkEnd: TimeInterval = isSubmenu ? 0.124 : 0.158
+
+        if elapsed >= sparkEnd {
+            return (UnfoldFrameState(boxRect: .zero, scanlineAlpha: 0, ignitionCoreAlpha: 0, sparkRect: nil, isSettled: false), true)
+        }
+
+        let topY = startRect.maxY
+        let ax: CGFloat = isSubmenu
+            ? (openedLeft ? startRect.maxX - 6.0 : startRect.minX + 6.0)
+            : max(startRect.minX + 12.0, min(startRect.maxX - 12.0, floor(pivotX)))
+
+        if elapsed >= horizEnd {
+            let spark = NSRect(x: floor(ax - 2.0), y: floor(topY - 8.0), width: 4.0, height: 4.0)
+            return (UnfoldFrameState(boxRect: .zero, scanlineAlpha: 0, ignitionCoreAlpha: 0, sparkRect: spark, isSettled: false), false)
+        }
+
+        let minBarH = min(startRect.height, 12.0)
+        if elapsed < foldUpEnd {
+            let u = max(0.0, min(1.0, elapsed / foldUpEnd))
+            let e = CGFloat(pow(u, 1.35))
+            let rawH = startRect.height - (startRect.height - minBarH) * e
+            let curH = min(startRect.height, max(minBarH, ceil(rawH / 6.0) * 6.0))
+            let rect = NSRect(x: startRect.minX, y: topY - curH, width: startRect.width, height: curH)
+            let core: CGFloat = u > 0.72 ? CGFloat((u - 0.72) / 0.28) : 0.0
+            return (UnfoldFrameState(boxRect: rect, scanlineAlpha: 1.0, ignitionCoreAlpha: core, sparkRect: nil, isSettled: false), false)
+        }
+
+        let u = max(0.0, min(1.0, (elapsed - foldUpEnd) / (horizEnd - foldUpEnd)))
+        let e = CGFloat(1.0 - pow(1.0 - u, 2.0))
+        let endLeft = max(startRect.minX, min(startRect.maxX - 14.0, ax - 7.0))
+        let endRight = min(startRect.maxX, endLeft + 14.0)
+        let curLeft = floor((startRect.minX + (endLeft - startRect.minX) * e) / 2.0) * 2.0
+        let curRight = ceil((startRect.maxX - (startRect.maxX - endRight) * e) / 2.0) * 2.0
+        let rect = NSRect(x: curLeft, y: topY - minBarH, width: max(12.0, curRight - curLeft), height: minBarH)
+        return (UnfoldFrameState(boxRect: rect, scanlineAlpha: 0, ignitionCoreAlpha: 1.0, sparkRect: nil, isSettled: false), false)
     }
 
     static func splitHeaderText(_ raw: String) -> (title: String, version: String?) {
@@ -564,19 +677,6 @@ final class PixelMenuContentView: NSView {
             }
         }
         return (trimmed, nil)
-    }
-
-    static func rowRevealState(index: Int, elapsed: TimeInterval, reduceMotion: Bool) -> (alpha: CGFloat, offsetY: CGFloat) {
-        if reduceMotion {
-            return (1.0, 0.0)
-        }
-        let delay = min(0.13, Double(max(0, index)) * 0.010)
-        let duration = 0.13
-        let rawT = max(0.0, min(1.0, (elapsed - delay) / duration))
-        let eased = CGFloat(1.0 - pow(1.0 - rawT, 3.0))
-        let rawOffset = (1.0 - eased) * 4.0
-        let offsetY = (rawOffset * 2.0).rounded() / 2.0
-        return (alpha: eased, offsetY: offsetY)
     }
 
     var preferredSize: NSSize {
@@ -596,6 +696,7 @@ final class PixelMenuContentView: NSView {
         self.entries = entries
         self.fixedWidth = width
         self.isSubmenu = isSubmenu
+        self.unfoldPivotX = width * 0.5
         self.reduceMotionActive = reduceMotion
         if reduceMotion {
             self.openElapsed = 10.0
@@ -617,18 +718,45 @@ final class PixelMenuContentView: NSView {
         stopMicroMotion()
     }
 
+    func configureUnfold(pivotX: CGFloat, openedLeft: Bool) {
+        self.unfoldPivotX = pivotX
+        self.submenuOpenedLeft = openedLeft
+        needsDisplay = true
+    }
+
+    func beginPixelFoldClose(holdFlash: Bool, completion: @escaping () -> Void) {
+        let liveRect = currentUnfoldState.boxRect
+        closeStartRect = (liveRect.width >= 12 && liveRect.height >= 10)
+            ? liveRect
+            : NSRect(origin: .zero, size: preferredSize)
+        closeElapsed = 0
+        closeHoldRemaining = holdFlash ? 0.045 : 0.0
+        isClosing = true
+        closeCompletion = completion
+        ensureTimerRate(high: true)
+        needsDisplay = true
+    }
+
     func startMicroMotion() {
-        guard microTimer == nil else { return }
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && !reduceMotionActive {
             reduceMotionActive = true
             openElapsed = 10.0
             needsDisplay = true
         }
+        let needsHigh = !reduceMotionActive && (isClosing || !currentUnfoldState.isSettled)
+        ensureTimerRate(high: needsHigh)
+    }
+
+    private func ensureTimerRate(high: Bool) {
+        if microTimer != nil && timerHighRate == high { return }
+        microTimer?.invalidate()
+        timerHighRate = high
         lastMicroTime = ProcessInfo.processInfo.systemUptime
-        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+        let interval: TimeInterval = high ? (1.0 / 120.0) : (1.0 / 60.0)
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             self?.stepMicroMotion()
         }
-        t.tolerance = 0.002
+        t.tolerance = high ? 0.0005 : 0.002
         RunLoop.main.add(t, forMode: .common)
         microTimer = t
     }
@@ -636,6 +764,7 @@ final class PixelMenuContentView: NSView {
     func stopMicroMotion() {
         microTimer?.invalidate()
         microTimer = nil
+        closeCompletion = nil
     }
 
     func advanceTimelineForTesting(dt: TimeInterval) {
@@ -657,10 +786,38 @@ final class PixelMenuContentView: NSView {
         animPhase += dt
         var dirty = false
 
-        let summonEnd = max(shimmerDuration, Self.cascadeCompleteTime) + 0.04
-        if !reduceMotionActive && openElapsed < summonEnd {
-            openElapsed += dt
-            dirty = true
+        if isClosing {
+            if closeHoldRemaining > 0 {
+                closeHoldRemaining = max(0, closeHoldRemaining - dt)
+                dirty = true
+            } else {
+                closeElapsed += dt
+                let outcome = Self.computeCloseFrame(
+                    startRect: closeStartRect,
+                    pivotX: unfoldPivotX,
+                    isSubmenu: isSubmenu,
+                    openedLeft: submenuOpenedLeft,
+                    elapsed: closeElapsed,
+                    reduceMotion: reduceMotionActive
+                )
+                dirty = true
+                if outcome.finished {
+                    let cb = closeCompletion
+                    closeCompletion = nil
+                    stopMicroMotion()
+                    cb?()
+                    return
+                }
+            }
+        } else {
+            let summonEnd = openUnfoldDuration + postUnfoldShimmerDuration + 0.05
+            if !reduceMotionActive && openElapsed < summonEnd {
+                openElapsed += dt
+                dirty = true
+                if microTimer != nil && timerHighRate && currentUnfoldState.isSettled {
+                    ensureTimerRate(high: false)
+                }
+            }
         }
 
         // Smooth gliding dark-keycap hover band across rows
@@ -851,67 +1008,130 @@ final class PixelMenuContentView: NSView {
         needsDisplay = true
     }
 
+    func invalidateShadowCache() {
+        lastShadowRect = .null
+    }
+
+    private func syncShadowPath(to boxRect: NSRect) {
+        guard let layer = self.layer else { return }
+        guard lastShadowRect != boxRect else { return }
+        lastShadowRect = boxRect
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if boxRect.width >= 10 && boxRect.height >= 10 {
+            layer.shadowOpacity = 0.62
+            layer.shadowPath = CGPath(rect: boxRect, transform: nil)
+        } else {
+            layer.shadowOpacity = 0.0
+            layer.shadowPath = nil
+        }
+        CATransaction.commit()
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
+        let frameState = currentUnfoldState
+        let boxRect = frameState.boxRect
+        syncShadowPath(to: boxRect)
+
+        // Final 4x4 pixel closing spark right before window orders out
+        if let spark = frameState.sparkRect, boxRect.width < 10 {
+            ctx.saveGState()
+            ctx.setShouldAntialias(false)
+            ctx.setFillColor(NSColor(calibratedRed: 0.78, green: 0.86, blue: 0.96, alpha: 0.55).cgColor)
+            ctx.fill(CGRect(x: spark.minX - 2, y: spark.minY + 1, width: 8, height: 2))
+            ctx.fill(CGRect(x: spark.minX + 1, y: spark.minY - 2, width: 2, height: 8))
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fill(spark)
+            ctx.restoreGState()
+            return
+        }
+
+        guard boxRect.width >= 10, boxRect.height >= 10 else { return }
+
+        let targetRadius = isSubmenu ? 5 : 6
+        let dynamicRadius = min(targetRadius, max(1, Int(boxRect.height) / 3 - 1))
+        let showRivets = !isSubmenu && boxRect.height >= 38 && boxRect.width >= fixedWidth - 4
+
         DarkPixelTheme.drawMenuPanel(
-            in: bounds,
-            pixelRadius: isSubmenu ? 5 : 6,
+            in: boxRect,
+            pixelRadius: dynamicRadius,
             shimmerProgress: shimmerProgress,
-            showRivets: !isSubmenu,
+            showRivets: showRivets,
             splitFromLeftEdge: isSubmenu
         )
 
+        // Stage-1 horizontal ignition / Stage-2 fold-close bright pixel core bar
+        if frameState.ignitionCoreAlpha > 0.02 {
+            let insetX = min(boxRect.width * 0.25, 6.0)
+            let coreW = max(4.0, boxRect.width - insetX * 2.0)
+            let coreY = floor(boxRect.midY - 1.0)
+            ctx.saveGState()
+            ctx.setShouldAntialias(false)
+            ctx.setFillColor(NSColor(calibratedRed: 0.76, green: 0.86, blue: 0.96, alpha: 0.45 * frameState.ignitionCoreAlpha).cgColor)
+            ctx.fill(CGRect(x: boxRect.minX + insetX, y: coreY - 1, width: coreW, height: 4))
+            ctx.setFillColor(NSColor(calibratedWhite: 1.0, alpha: 0.92 * frameState.ignitionCoreAlpha).cgColor)
+            ctx.fill(CGRect(x: boxRect.minX + insetX, y: coreY, width: coreW, height: 2))
+            ctx.restoreGState()
+        }
+
         PixelFont.registerIfNeeded()
 
-        // Smooth gliding dark-keycap hover highlight (or guaranteed row-locked white click-flash band!)
-        let innerW = fixedWidth - Self.framePad * 2
-        if let cIdx = clickedIndex, cIdx < rowRects.count {
-            let cReveal = Self.rowRevealState(index: cIdx, elapsed: openElapsed, reduceMotion: reduceMotionActive)
-            let cRect = rowRects[cIdx].offsetBy(dx: 0, dy: cReveal.offsetY)
-            let flashRect = NSRect(
-                x: Self.framePad + 2,
-                y: floor(cRect.minY) + 1,
-                width: innerW - 4,
-                height: Self.rowHeightAction - 2
-            )
-            drawHoverHighlight(in: flashRect, alpha: max(0.35, cReveal.alpha), flash: true)
-        } else if let hoverY = visualHoverY, visualHoverAlpha > 0.02 {
-            let hoverRowAlpha: CGFloat
-            if let hIdx = hoveredIndex {
-                hoverRowAlpha = Self.rowRevealState(index: hIdx, elapsed: openElapsed, reduceMotion: reduceMotionActive).alpha
-            } else {
-                hoverRowAlpha = 1.0
-            }
-            let combinedAlpha = visualHoverAlpha * hoverRowAlpha
-            if combinedAlpha > 0.02 {
+        // Clip interior rows strictly inside the currently unfolded stepped pixel box (1:1 zero-scale sharpness!)
+        let clipRect = boxRect.insetBy(dx: 2.0, dy: 3.0)
+        if clipRect.width > 8 && clipRect.height > 6 {
+            ctx.saveGState()
+            ctx.clip(to: clipRect)
+
+            let innerW = fixedWidth - Self.framePad * 2
+            if let cIdx = clickedIndex, cIdx < rowRects.count {
+                let cRect = rowRects[cIdx]
+                let flashRect = NSRect(
+                    x: Self.framePad + 2,
+                    y: floor(cRect.minY) + 1,
+                    width: innerW - 4,
+                    height: Self.rowHeightAction - 2
+                )
+                drawHoverHighlight(in: flashRect, alpha: 1.0, flash: true)
+            } else if let hoverY = visualHoverY, visualHoverAlpha > 0.02 {
                 let glideRect = NSRect(
                     x: Self.framePad + 2,
                     y: floor(hoverY) + 1,
                     width: innerW - 4,
                     height: Self.rowHeightAction - 2
                 )
-                drawHoverHighlight(in: glideRect, alpha: combinedAlpha, flash: false)
+                drawHoverHighlight(in: glideRect, alpha: visualHoverAlpha, flash: false)
             }
-        }
 
-        let cursorBobX: CGFloat = CGFloat(lastCursorBob)
-        let emeraldPrimary = NSColor(calibratedRed: 0.36, green: 0.92, blue: 0.58, alpha: 1.0)
-        let emeraldHi      = NSColor(calibratedRed: 0.62, green: 0.98, blue: 0.76, alpha: 1.0)
-        let emeraldDeepBg  = NSColor(calibratedRed: 0.06, green: 0.22, blue: 0.14, alpha: 1.0)
-        let heartPrimary   = NSColor(calibratedRed: 1.00, green: 0.37, blue: 0.50, alpha: 1.0)
-        let heartHi        = NSColor(calibratedRed: 1.00, green: 0.68, blue: 0.76, alpha: 1.0)
+            let cursorBobX: CGFloat = CGFloat(lastCursorBob)
+            let emeraldPrimary = NSColor(calibratedRed: 0.36, green: 0.92, blue: 0.58, alpha: 1.0)
+            let emeraldHi      = NSColor(calibratedRed: 0.62, green: 0.98, blue: 0.76, alpha: 1.0)
+            let emeraldDeepBg  = NSColor(calibratedRed: 0.06, green: 0.22, blue: 0.14, alpha: 1.0)
+            let heartPrimary   = NSColor(calibratedRed: 1.00, green: 0.37, blue: 0.50, alpha: 1.0)
+            let heartHi        = NSColor(calibratedRed: 1.00, green: 0.68, blue: 0.76, alpha: 1.0)
 
-        for (idx, entry) in entries.enumerated() {
-            let reveal = Self.rowRevealState(index: idx, elapsed: openElapsed, reduceMotion: reduceMotionActive)
-            guard reveal.alpha > 0.01 else { continue }
+            for (idx, entry) in entries.enumerated() {
+                let rect = rowRects[idx]
+                guard rect.intersects(clipRect) else { continue }
 
-            let rect = rowRects[idx].offsetBy(dx: 0, dy: reveal.offsetY)
-            let isHovered = (hoveredIndex == idx)
-            let isFlash = (clickedIndex != nil && clickedIndex == idx)
+                let isHovered = (hoveredIndex == idx)
+                let isFlash = (clickedIndex != nil && clickedIndex == idx)
 
-            ctx.saveGState()
-            ctx.setAlpha(reveal.alpha)
+                // Phosphor wake sheen on the row currently emerging just above the advancing pixel scanline
+                if !frameState.isSettled && !isClosing && frameState.scanlineAlpha > 0.05 {
+                    let distAboveScan = rect.midY - boxRect.minY
+                    if distAboveScan >= 0 && distAboveScan < 20.0 {
+                        let wake = (1.0 - distAboveScan / 20.0) * 0.16 * frameState.scanlineAlpha
+                        ctx.saveGState()
+                        ctx.setShouldAntialias(false)
+                        ctx.setFillColor(NSColor(calibratedRed: 0.85, green: 0.92, blue: 1.0, alpha: wake).cgColor)
+                        ctx.fill(CGRect(x: rect.minX + 2, y: rect.minY, width: rect.width - 4, height: rect.height))
+                        ctx.restoreGState()
+                    }
+                }
+
+                ctx.saveGState()
 
             switch entry {
             case .header(let text, let leftIcon, let rightIcon):
@@ -1159,6 +1379,26 @@ final class PixelMenuContentView: NSView {
                 )
             }
 
+                ctx.restoreGState()
+            }
+
+            ctx.restoreGState()
+        }
+
+        // Crisp 2pt bright-white + cool-silver pixel scanline riding the advancing/folding bottom border!
+        if frameState.scanlineAlpha > 0.02 && boxRect.height >= 16 {
+            let insetX = CGFloat(max(4, dynamicRadius))
+            let scanW = max(6.0, boxRect.width - insetX * 2.0)
+            let scanX = boxRect.minX + insetX
+            let scanY = boxRect.minY + 2.0
+            ctx.saveGState()
+            ctx.setShouldAntialias(false)
+            ctx.setFillColor(NSColor(calibratedWhite: 1.0, alpha: 0.94 * frameState.scanlineAlpha).cgColor)
+            ctx.fill(CGRect(x: scanX, y: scanY, width: scanW, height: 1.0))
+            ctx.setFillColor(NSColor(calibratedRed: 0.68, green: 0.80, blue: 0.94, alpha: 0.52 * frameState.scanlineAlpha).cgColor)
+            ctx.fill(CGRect(x: scanX, y: scanY + 1.0, width: scanW, height: 1.0))
+            ctx.setFillColor(NSColor(calibratedWhite: 1.0, alpha: 0.16 * frameState.scanlineAlpha).cgColor)
+            ctx.fill(CGRect(x: scanX, y: scanY + 2.0, width: scanW, height: 2.0))
             ctx.restoreGState()
         }
     }
