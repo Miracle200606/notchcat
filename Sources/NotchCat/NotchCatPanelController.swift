@@ -20,6 +20,15 @@ private final class NotchPanel: NSPanel {
 /// - Expanding: slides horizontally out from the notch first, then drops straight down with a gentle spring.
 /// - Collapsing: waits 0.9s, retracts straight UP flush with the notch bottom first, then slides horizontally back into the resting wing (click outside / Esc collapses immediately).
 final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
+    struct RestingSilhouetteGeometry: Equatable {
+        let visualRect: NSRect
+        let triggerRect: NSRect
+        let rightShoulder: CGFloat
+        let rightBottomRadius: CGFloat
+        let cameraCenterX: CGFloat
+    }
+
+    private static let virtualNotchDefaultsKey = "NotchCatVirtualNotchEnabledV1"
     private static let wingWidth: CGFloat = 62
     private static let restingShoulder: CGFloat = 9
     private static let expandedShoulder: CGFloat = 14
@@ -50,6 +59,8 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
 
     private let heroCat = CatView()
     private let pillDot = PixelLedDotView()
+    private let cameraLensView = NotchCameraLensView()
+    private var isVirtualNotchEnabled: Bool = NotchCatPanelController.loadVirtualNotchEnabled()
 
     private let cardContent = NSView()
     private let trafficLightBadge = PixelTrafficLightView()
@@ -239,6 +250,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         heroCat.layer?.magnificationFilter = .nearest
         heroCat.layer?.minificationFilter = .nearest
         pillDot.wantsLayer = true
+        cameraLensView.wantsLayer = true
 
         cardContent.wantsLayer = true
         cardContent.alphaValue = 0
@@ -306,6 +318,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         }
 
         islandView.addSubview(cardContent)
+        islandView.addSubview(cameraLensView)
         islandView.addSubview(pillDot)
         islandView.addSubview(heroCat)
 
@@ -398,7 +411,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
                 guard let self, self.isExpanded, !self.isMenuOpen else { return }
                 let mouse = NSEvent.mouseLocation
                 let active = self.screenRect(for: self.currentExpandedRect()).insetBy(dx: -4, dy: -4)
-                let trigger = self.screenRect(for: self.currentRestingRect()).insetBy(dx: -4, dy: -4)
+                let trigger = self.screenRect(for: self.currentRestingTriggerRect()).insetBy(dx: -4, dy: -4)
                 let inside = active.contains(mouse) || trigger.contains(mouse)
                 self.pointerInside = inside
                 if !inside {
@@ -507,6 +520,14 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
                 icon: .cat,
                 hasSubmenu: true
             ),
+            .action(
+                id: "virtualNotch",
+                title: "虚拟刘海与摄像头",
+                icon: .star,
+                checked: isVirtualNotchEnabled
+            ) { [weak self] in
+                self?.toggleVirtualNotch()
+            },
             .divider,
             .section(title: musicTitle, icon: .note),
             .action(id: "play", title: m.isPlaying ? "暂停播放" : "播放音乐", icon: m.isPlaying ? .pause : .play) { [weak self] in
@@ -833,13 +854,65 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         return p
     }
 
-    private func currentRestingRect() -> NSRect {
-        // Extend 24pt cleanly inside the dead camera notch with a flat right edge + flat bottom edge
-        // so the black wing merges 100% seamlessly with the physical MacBook notch!
+    static func loadVirtualNotchEnabled(from defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: virtualNotchDefaultsKey) != nil else {
+            return true
+        }
+        return defaults.bool(forKey: virtualNotchDefaultsKey)
+    }
+
+    static func saveVirtualNotchEnabled(_ enabled: Bool, to defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: virtualNotchDefaultsKey)
+    }
+
+    static func restingSilhouetteGeometry(
+        notchLeftLocalX: CGFloat,
+        islandRightEdgeLocalX: CGFloat,
+        barHeight: CGFloat,
+        virtualNotchEnabled: Bool,
+        widthProgress: CGFloat,
+        dropProgress: CGFloat
+    ) -> RestingSilhouetteGeometry {
+        _ = widthProgress
+        let dt = max(0, min(1, dropProgress))
         let left = notchLeftLocalX - Self.wingWidth
-        let right = notchLeftLocalX + 24.0
         let bottom = Self.panelHeight - barHeight
-        return NSRect(x: left, y: bottom, width: right - left, height: barHeight)
+        let triggerRight = notchLeftLocalX + 16.0
+        let triggerRect = NSRect(x: left, y: bottom, width: triggerRight - left, height: barHeight)
+
+        let visualRight: CGFloat
+        let rightShoulder: CGFloat
+        let rightBottomRadius: CGFloat
+        if virtualNotchEnabled {
+            visualRight = max(notchLeftLocalX + 24.0, islandRightEdgeLocalX)
+            rightShoulder = Self.restingShoulder + (Self.expandedShoulder - Self.restingShoulder) * dt
+            rightBottomRadius = Self.pillBottomRadius + (Self.cardBottomRadius - Self.pillBottomRadius) * dt
+        } else {
+            visualRight = notchLeftLocalX + 24.0
+            rightShoulder = Self.expandedShoulder * max(0, min(1, dt / 0.18))
+            rightBottomRadius = Self.cardBottomRadius * max(0, min(1, dt / 0.24))
+        }
+
+        let visualRect = NSRect(x: left, y: bottom, width: visualRight - left, height: barHeight)
+        let cameraCenterX = floor((notchLeftLocalX + islandRightEdgeLocalX) / 2.0)
+        return RestingSilhouetteGeometry(
+            visualRect: visualRect,
+            triggerRect: triggerRect,
+            rightShoulder: rightShoulder,
+            rightBottomRadius: rightBottomRadius,
+            cameraCenterX: cameraCenterX
+        )
+    }
+
+    private func currentRestingTriggerRect() -> NSRect {
+        Self.restingSilhouetteGeometry(
+            notchLeftLocalX: notchLeftLocalX,
+            islandRightEdgeLocalX: islandRightEdgeLocalX,
+            barHeight: barHeight,
+            virtualNotchEnabled: isVirtualNotchEnabled,
+            widthProgress: widthVal,
+            dropProgress: dropVal
+        ).triggerRect
     }
 
     private var currentCardDropBelowBar: CGFloat {
@@ -859,7 +932,15 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         let dtShape = max(0, min(1.04, dropRaw))
         let dt = max(0, min(1, dropRaw))
 
-        let r0 = currentRestingRect()
+        let restGeo = Self.restingSilhouetteGeometry(
+            notchLeftLocalX: notchLeftLocalX,
+            islandRightEdgeLocalX: islandRightEdgeLocalX,
+            barHeight: barHeight,
+            virtualNotchEnabled: isVirtualNotchEnabled,
+            widthProgress: wt,
+            dropProgress: dt
+        )
+        let r0 = restGeo.visualRect
         let r1 = currentExpandedRect()
 
         let left = r0.minX + (r1.minX - r0.minX) * wt
@@ -904,10 +985,8 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         let leftShoulder = Self.restingShoulder + 1.5 * wt + (Self.expandedShoulder - Self.restingShoulder - 1.5) * dt
         // Bottom-left radius breathes gracefully 11pt -> 13.5pt during horizontal slide, then 13.5pt -> 22pt during drop
         let lbr = Self.pillBottomRadius + 2.5 * wt + (Self.cardBottomRadius - Self.pillBottomRadius - 2.5) * dt
-        // Right bottom corner stays EXACTLY 0 when flush with the notch (no dent!),
-        // and grows strictly smaller than the drop distance so it never eats into the notch baseline.
-        let rbr = Self.cardBottomRadius * max(0, min(1, dt / 0.24))
-        let rightShoulder = Self.expandedShoulder * max(0, min(1, dt / 0.18))
+        let rbr = restGeo.rightBottomRadius
+        let rightShoulder = restGeo.rightShoulder
 
         let path = makeNotchPath(
             left: left, right: right, bottom: bottom, top: top,
@@ -1007,6 +1086,21 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         pillDot.frame = NSRect(x: floor(notchLeftLocalX - 10), y: floor(barCenterY - 3), width: 6, height: 6)
         pillDot.alphaValue = dotAlpha
         pillDot.isHidden = dotAlpha < 0.02
+
+        // Realistic dark optical camera lens centered in the virtual notch (visible in both collapsed & expanded screenshots!)
+        cameraLensView.barHeight = barHeight
+        cameraLensView.isHidden = !isVirtualNotchEnabled
+        if isVirtualNotchEnabled {
+            let camW: CGFloat = 44.0
+            let camH: CGFloat = 22.0
+            setFrameIfNeeded(cameraLensView, NSRect(
+                x: restGeo.cameraCenterX - camW * 0.5,
+                y: floor(barCenterY - camH * 0.5),
+                width: camW,
+                height: camH
+            ))
+            cameraLensView.alphaValue = entranceWingReveal
+        }
 
         // Expanded card content (status + Apple Music mini-player + optional update banner + action buttons) clipped cleanly to island mask.
         let cardW = r1.width
@@ -1348,7 +1442,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
             }
         }
 
-        let triggerRect = screenRect(for: currentRestingRect()).insetBy(dx: -4, dy: -4)
+        let triggerRect = screenRect(for: currentRestingTriggerRect()).insetBy(dx: -4, dy: -4)
         let expandedHitRect = screenRect(for: currentExpandedRect()).insetBy(dx: -4, dy: -4)
         let hit = isExpanded ? (expandedHitRect.contains(mouse) || triggerRect.contains(mouse)) : triggerRect.contains(mouse)
         panel.ignoresMouseEvents = !hit
@@ -1791,7 +1885,7 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
     @objc private func handleIslandClick(_ sender: NSClickGestureRecognizer) {
         let pt = sender.location(in: islandView)
         if !isExpanded {
-            if currentRestingRect().insetBy(dx: -4, dy: -4).contains(pt) {
+            if currentRestingTriggerRect().insetBy(dx: -4, dy: -4).contains(pt) {
                 setExpanded(true)
             }
             return
@@ -1817,6 +1911,13 @@ final class NotchCatPanelController: NSObject, NSGestureRecognizerDelegate {
         petAnimElapsed = 0
         petAnimActive = true
         setFrameRate(high: true)
+    }
+
+    private func toggleVirtualNotch() {
+        isVirtualNotchEnabled.toggle()
+        Self.saveVirtualNotchEnabled(isVirtualNotchEnabled)
+        updateGeometry(widthRaw: widthVal, dropRaw: dropVal)
+        refreshMenuState()
     }
 
     @objc private func toggleSound() {

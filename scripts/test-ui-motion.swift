@@ -480,6 +480,115 @@ struct UIMotionTestRunner {
             expect(maxInteriorLum > 0.85, "Reduce motion frame-0 render must draw bright menu text/icons immediately, got \(maxInteriorLum)")
         }
 
+        runTest("VirtualNotch.SilhouetteGeometryEnabledVsDisabled") {
+            let gOnRest = NotchCatPanelController.restingSilhouetteGeometry(
+                notchLeftLocalX: 144,
+                islandRightEdgeLocalX: 352,
+                barHeight: 37,
+                virtualNotchEnabled: true,
+                widthProgress: 0,
+                dropProgress: 0
+            )
+            expect(gOnRest.visualRect.minX == 82, "Expected left wing minX 82, got \(gOnRest.visualRect.minX)")
+            expect(gOnRest.visualRect.maxX == 352, "Virtual notch must span full hardware notch right edge 352, got \(gOnRest.visualRect.maxX)")
+            expect(gOnRest.rightShoulder == 9.0, "Expected symmetric 9pt right concave ear at rest, got \(gOnRest.rightShoulder)")
+            expect(gOnRest.rightBottomRadius == 11.0, "Expected symmetric 11pt right bottom radius at rest, got \(gOnRest.rightBottomRadius)")
+            expect(gOnRest.triggerRect.minX == 82 && gOnRest.triggerRect.maxX == 160, "Hover trigger must stay isolated to left cat wing [82, 160], got \(gOnRest.triggerRect)")
+            expect(gOnRest.cameraCenterX == 248.0, "Camera must sit at hardware notch midpoint 248, got \(gOnRest.cameraCenterX)")
+
+            let gOffRest = NotchCatPanelController.restingSilhouetteGeometry(
+                notchLeftLocalX: 144,
+                islandRightEdgeLocalX: 352,
+                barHeight: 37,
+                virtualNotchEnabled: false,
+                widthProgress: 0,
+                dropProgress: 0
+            )
+            expect(gOffRest.visualRect.maxX == 168, "Disabled virtual notch must keep original +24pt stub (168), got \(gOffRest.visualRect.maxX)")
+            expect(gOffRest.rightShoulder == 0 && gOffRest.rightBottomRadius == 0, "Disabled virtual notch must have flat right seam at rest")
+
+            let gOnExpanded = NotchCatPanelController.restingSilhouetteGeometry(
+                notchLeftLocalX: 144,
+                islandRightEdgeLocalX: 352,
+                barHeight: 37,
+                virtualNotchEnabled: true,
+                widthProgress: 1.0,
+                dropProgress: 1.0
+            )
+            expect(gOnExpanded.rightShoulder == 14.0 && gOnExpanded.rightBottomRadius == 22.0, "Expanded right ear/corner must breathe smoothly to 14/22")
+        }
+
+        runTest("VirtualNotch.CameraLensViewRendersOpticalDetailsAndHitTestsNil") {
+            expect(NotchCameraLensView.lensDiameter(forBarHeight: 37) == 13.0, "Notched MacBook barHeight 37 -> 13pt lens")
+            expect(NotchCameraLensView.lensDiameter(forBarHeight: 24) == 10.0, "External display barHeight 24 -> 10pt lens")
+
+            let lens = NotchCameraLensView(frame: NSRect(x: 0, y: 0, width: 44, height: 22))
+            lens.barHeight = 37
+            expect(lens.hitTest(NSPoint(x: 22, y: 11)) == nil, "Camera lens view must be 100% mouse-transparent")
+
+            // Render over pure #000000 at 2x Retina into bitmap and inspect optical coating & specular highlight
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: 88, pixelsHigh: 44,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ), let gctx = NSGraphicsContext(bitmapImageRep: rep) else {
+                expect(false, "Failed to allocate bitmap for camera lens")
+                return
+            }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = gctx
+            gctx.cgContext.scaleBy(x: 2.0, y: 2.0)
+            gctx.cgContext.setFillColor(NSColor.black.cgColor)
+            gctx.cgContext.fill(CGRect(x: 0, y: 0, width: 44, height: 22))
+            lens.draw(lens.bounds)
+            NSGraphicsContext.restoreGraphicsState()
+
+            var foundBlueCoat = false
+            var maxLensLum = 0.0
+            for py in 8..<36 {
+                for px in 30..<58 {
+                    if let c = rep.colorAt(x: px, y: py)?.usingColorSpace(.sRGB) {
+                        let r = Double(c.redComponent), g = Double(c.greenComponent), b = Double(c.blueComponent)
+                        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                        maxLensLum = max(maxLensLum, lum)
+                        if b > r + 0.04 && b > 0.14 { foundBlueCoat = true }
+                    }
+                }
+            }
+            expect(foundBlueCoat, "Optical lens must exhibit subtle blue/violet AR-coating sheen")
+            expect(maxLensLum > 0.30, "Optical lens must exhibit crisp specular glass catchlight, got \(maxLensLum)")
+
+            // Corner outside lens must remain pure #000000 (no rectangular box bleed)
+            if let corner = rep.colorAt(x: 2, y: 2)?.usingColorSpace(.sRGB) {
+                expect(corner.redComponent < 0.01 && corner.greenComponent < 0.01 && corner.blueComponent < 0.01, "No background box bleed outside circular lens")
+            }
+
+            // Right-side unlit sensor pinhole (pt x=35 -> px=70) must NEVER glow bright green!
+            var maxSensorGreen = 0.0
+            for py in 18..<26 {
+                for px in 66..<74 {
+                    if let c = rep.colorAt(x: px, y: py)?.usingColorSpace(.sRGB) {
+                        maxSensorGreen = max(maxSensorGreen, Double(c.greenComponent))
+                    }
+                }
+            }
+            expect(maxSensorGreen < 0.20, "Unlit side sensor dot must never mimic active green camera LED, got g=\(maxSensorGreen)")
+        }
+
+        runTest("VirtualNotch.PreferencePersistenceDefaultsToTrue") {
+            let suite = "local.miracle200606.NotchCat.test.virtualNotch.\(UUID().uuidString)"
+            guard let ud = UserDefaults(suiteName: suite) else {
+                expect(false, "Failed to create isolated UserDefaults suite")
+                return
+            }
+            defer { ud.removePersistentDomain(forName: suite) }
+            expect(NotchCatPanelController.loadVirtualNotchEnabled(from: ud) == true, "Virtual notch must default to ON")
+            NotchCatPanelController.saveVirtualNotchEnabled(false, to: ud)
+            expect(NotchCatPanelController.loadVirtualNotchEnabled(from: ud) == false, "Persisted OFF state must reload as false")
+            NotchCatPanelController.saveVirtualNotchEnabled(true, to: ud)
+            expect(NotchCatPanelController.loadVirtualNotchEnabled(from: ud) == true, "Persisted ON state must reload as true")
+        }
+
         print("Total assertions: \(totalTests), Failed: \(failedTests)")
         exit(failedTests == 0 ? 0 : 1)
     }
